@@ -113,6 +113,39 @@ class TestTelemetryVetoes:
         # avg duty == 0 -> no net translation -> pure turn is allowed
         assert decision.approved
 
+    def test_unknown_forward_clearance_blocks_motion(self) -> None:
+        gate = _gate()
+        gate.arm()
+        ctx = SafetyContext(front_clearance_cm=None, rear_clearance_cm=300.0)
+        decision = gate.filter(_move_cmd(linear=0.4), ctx)
+        assert decision.rejected
+        assert "sonar" in decision.reason
+        assert decision.command.left_duty == 0
+        assert decision.command.brake is True
+
+    def test_unknown_rear_clearance_blocks_reverse(self) -> None:
+        gate = _gate()
+        gate.arm()
+        ctx = SafetyContext(front_clearance_cm=300.0, rear_clearance_cm=None)
+        decision = gate.filter(_move_cmd(linear=-0.3), ctx)
+        assert decision.rejected
+        assert "sonar" in decision.reason
+
+    def test_clearance_above_threshold_does_not_veto(self) -> None:
+        gate = _gate()
+        gate.arm()
+        ctx = SafetyContext(front_clearance_cm=200.0, rear_clearance_cm=200.0)
+        decision = gate.filter(_move_cmd(linear=0.4), ctx)
+        assert decision.approved
+
+    def test_clearance_below_threshold_vetoes(self) -> None:
+        gate = _gate()
+        gate.arm()
+        ctx = SafetyContext(front_clearance_cm=5.0, rear_clearance_cm=200.0)
+        decision = gate.filter(_move_cmd(linear=0.4), ctx)
+        assert decision.rejected
+        assert "obstacle" in decision.reason
+
 
 class TestApproval:
     def test_clear_path_forwards_approved(self) -> None:

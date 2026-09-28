@@ -46,6 +46,7 @@ public:
     bool estopLatched() const { return estop_latched_; }
     bool watchdogExpired(u32 now) const { return watchdog_.expired(now); }
     bool obstacleStopActive() const { return obstacle_stop_; }
+    bool sonarFaultActive() const { return sonar_fault_; }
     i8 lastLeft() const { return driver_.left(); }
     i8 lastRight() const { return driver_.right(); }
     bool lastBraking() const { return driver_.braking(); }
@@ -75,6 +76,7 @@ private:
     Stats stats_{};
     bool estop_latched_ = false;
     bool obstacle_stop_ = false;
+    bool sonar_fault_ = false;
     u8 tx_seq_ = 0;
 };
 

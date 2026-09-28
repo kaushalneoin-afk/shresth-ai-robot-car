@@ -103,8 +103,13 @@ void RobotBrain::applySafety(u32 now) {
         }
     }
 
+    // Fail-closed: motion requires EVERY configured sonar to report a valid
+    // reading. An invalid/timeout/missing sonar is treated as "unknown
+    // hazard", never as "clear". SF_SONAR_FAULT therefore holds the motors.
+    sonar_fault_ = sonar_.validCount() < FW_SONAR_COUNT;
+
     bool hold = estop_latched_ || watchdog_.expired(now) || obstacle_stop_ ||
-                battery_.critical();
+                sonar_fault_ || battery_.critical();
     if (hold) {
         // The driver reflects whatever was ACKed last; safety overrides it.
         driver_.brakeAll();
@@ -210,7 +215,7 @@ void RobotBrain::handleFrame(const Frame& frame) {
             }
             bool in_range = left >= -100 && left <= 100 && right >= -100 && right <= 100;
             bool held = estop_latched_ || watchdog_.expired(uptime_ms_) ||
-                        obstacle_stop_ || battery_.critical();
+                        obstacle_stop_ || sonar_fault_ || battery_.critical();
             if (!in_range) {
                 ++stats_.nacks;  // belt & braces: protocol says [-100,100]
                 emit(FT_NACK, frame.seq, nullptr, 0);

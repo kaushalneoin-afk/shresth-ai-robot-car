@@ -16,6 +16,21 @@ ArduinoHal::ArduinoHal() {
     pinMode(FW_MOTOR_IN4_PIN, OUTPUT);   // R dir
     pinMode(FW_STATUS_LED_PIN, OUTPUT);
     pinMode(FW_ESTOP_BUTTON_PIN, INPUT_PULLUP);  // active low
+
+    // HC-SR04 pairs: TRIG = OUTPUT (idle LOW), ECHO = INPUT. ECHO must stay
+    // behind a 5V->3.3V divider; never connect raw 5V to these GPIOs.
+    pinMode(FW_SONAR_TRIG_0, OUTPUT);
+    pinMode(FW_SONAR_TRIG_1, OUTPUT);
+    pinMode(FW_SONAR_TRIG_2, OUTPUT);
+    pinMode(FW_SONAR_TRIG_3, OUTPUT);
+    pinMode(FW_SONAR_ECHO_0, INPUT);
+    pinMode(FW_SONAR_ECHO_1, INPUT);
+    pinMode(FW_SONAR_ECHO_2, INPUT);
+    pinMode(FW_SONAR_ECHO_3, INPUT);
+    digitalWrite(FW_SONAR_TRIG_0, LOW);
+    digitalWrite(FW_SONAR_TRIG_1, LOW);
+    digitalWrite(FW_SONAR_TRIG_2, LOW);
+    digitalWrite(FW_SONAR_TRIG_3, LOW);
 }
 
 u32 ArduinoHal::millis() { return ::millis(); }

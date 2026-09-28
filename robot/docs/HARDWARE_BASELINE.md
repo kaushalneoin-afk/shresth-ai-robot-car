@@ -160,8 +160,8 @@ it is driven on hardware.
 | --- | --- | --- |
 | L298N ENA/IN1/IN2 | 12/13/14 | **driven and verified**: both left motors moved on command at duty 20/40/52 |
 | L298N ENB/IN3/IN4 | 8/10/11 | **driven and verified**: both right motors moved on command at duty 20/40 |
-| Front-left/center/right HC-SR04 | trig 4/16/18, echo 6/17/5 | center/right pins safe; front-left 4/6 NEW (unverified until step 4); sensors + 3.3V dividers UNVERIFIED |
-| Rear HC-SR04 | trig 21, echo 7 | pins safe; sensor UNVERIFIED |
+| Front-left/center/right HC-SR04 | trig 4/16/18, echo 6/17/5 | **HARDWARE VERIFIED** — real distances from all three (see HC-SR04 section) |
+| Rear HC-SR04 | trig 21, echo 7 | **HARDWARE VERIFIED** — real distances (see HC-SR04 section) |
 | Battery ADC | 9 | divider 1k/330 wired, `battery_divider_x100: 403`; firmware reports 7.2-7.4 V; **no multimeter cross-check** |
 | E-stop button | 1 | **NOT INSTALLED** — no physical button wired to GPIO1 (user-confirmed). Frame-based e-stop path verified only. See "Physical e-stop" below. |
 | Status LED | 2 | pin safe; LED blink observed logic-side only |
@@ -190,6 +190,84 @@ To close this item: install a button with one leg on **GPIO1** and the other on
 **GND** (not 3.3 V), then re-run the press test. Expected pass criteria are
 `SF_ESTOP_LATCHED` set on press, MOTOR NACKed while latched, and a successful
 `FT_RESET` recovery. Until then the robot has **no physical emergency stop**.
+
+## HC-SR04 ultrasonic subsystem — **HARDWARE VERIFIED** (session 2026-09-29)
+
+Four HC-SR04 modules breadboarded on the ESP32-S3 and exercised with the
+flashed firmware. All readings below are REAL hardware telemetry from the ESP32
+SONAR_ALL / STATUS / DIAG frames; the sensors were physically connected to a
+separate 5 V power-bank supply (never the ESP32 rail).
+
+### Exact GPIO map (final, do not change)
+
+| Channel | TRIG GPIO | ECHO GPIO | Mount |
+| --- | --- | --- | --- |
+| Front-Left (FL) | 4 | 6 | 45 deg outward |
+| Front-Center (FC) | 16 | 17 | 0 deg |
+| Front-Right (FR) | 18 | 5 | 45 deg outward |
+| Rear | 21 | 7 | straight backward |
+
+Matches `configs/hardware.yaml`, regenerated `config/wiring.h`, and DIAG PINS
+`s4,16,18,21 e6,17,5,7` verbatim. ECHO pins (6, 17, 5, 7) are read through
+HW-divider pairs to 3.3 V (R_high 1 kOhm, R_low 2 kOhm to GND).
+
+### Power arrangement (user-confirmed, intentional)
+
+- All HC-SR04 VCC from a separate 5 V power-bank supply (NOT the ESP32 rail).
+- All HC-SR04 GND to that supply GND; sensor GND is common with ESP32 GND.
+- Motors were NEVER commanded during sonar testing.
+- GPIO9 battery ADC remained disconnected throughout.
+
+### Fail-closed safety behavior (verified)
+
+- ESP32: `applySafety()` = `sonar_fault_` when `validCount < FW_SONAR_COUNT`
+  (any invalid/timeout => SONAR_FAULT). Fault => `brakeAll()` + MOTOR frames
+  NACKed. Motion unblocks only once all four sonars are valid again.
+- Pi `SafetyGate`: `None` clearance is a **refusal source** ("forward/rear
+  sonar unknown; motion refused"), never translated to `max_range_cm`.
+- Verified on hardware: `SELF_TEST sonar_valid=4`; transient single-sensor
+  no-echo observed (Rear up to ~8/143 polls, FR ~3/143) correctly yields
+  short-lived `SONAR_FAULT` holds rather than clear-path motion.
+
+### Build / flash verification
+
+- Real ESP32-S3 build on the Pi (`arduino-cli 1.5.1`,
+  `esp32:esp32:esp32s3:CDCOnBoot=cdc`): **PASSED**, 318633 B (24% flash),
+  22920 B RAM (6%).
+- Flash: **PASSED** — 318784 B at `0x10000`, `Hash of data verified`,
+  hard reset, re-enumerated `/dev/ttyACM0`.
+- Link integrity across calibration runs: `ce=0 na=0 es=0 mo=0` DIAG STATS
+  (no CRC errors, no NACKs). Ping/status/sonar telemetry all ACKed.
+
+### Static calibration (7 runs, objects ~15-20 cm, all targets static)
+
+Measurement-only; NO firmware/GPIO/constant changes during the runs. 300
+readings per sensor per run via `scripts/sonar_calib.py` (read-only, never
+sends motor frames). Final Run 7 statistics:
+
+| Sensor | Valid | No-echo | Min | Max | Median | Mean | Stdev |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| FL | 300 | 0 | 19.0 | 19.0 | **19.0** | 19.0 | 0.00 |
+| FC | 299 | 1 | 18.0 | 23.0 | **20.0** | 20.0 | 1.18 |
+| FR | 299 | 1 | 18.0 | 21.0 | **19.0** | 19.2 | 0.44 |
+| Rear | 299 | 1 | 17.0 | 19.0 | **18.0** | 18.0 | 0.27 |
+
+All four channels returned steady real distance readings across all 7 runs;
+no persistent timeout/no-echo problem. Diagnostics:
+`PINS s4,16,18,21 e6,17,5,7` exact; `SELF_TEST sonar_valid=4`.
+
+### Known limitations (do not overclaim)
+
+- Targets were manually positioned and measured only ~15-20 cm; **no ruler
+  cross-check per sensor** and **no firmware calibration offsets applied**.
+  Per-channel offset vs the ~20 cm placement was roughly FL -1, FC +/-0,
+  FR +1..+3, Rear -2..-3 cm and drifted between runs, consistent with physical
+  placement rather than electronics.
+- A ruler-measured, fixed-position target table is the recommended next step
+  before any per-sensor additive calibration constants are set.
+- HC-SR04 absolute accuracy at longer range (>>20 cm) is UNVERIFIED.
+- GPIO9 battery ADC was disconnected for the whole validation, so battery
+  `BATTERY_LOW`/`BATTERY_CRITICAL` flags were set during runs (expected).
 
 ## Known conflict
 

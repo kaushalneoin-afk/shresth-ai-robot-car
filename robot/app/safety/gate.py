@@ -109,19 +109,21 @@ class SafetyGate:
         # Obstacle veto in the commanded direction. Commanded direction is
         # "forward" if average duty > 0 else "backward" (spin-in-place has no
         # net translation, so the gate allows it only when laterally clear).
+        # A SONAR reading is safe only when it is valid: None/unknown clearance
+        # is a refusal source, never treated as "clear".
         avg_duty = (command.left_duty + command.right_duty) / 2.0
         if avg_duty > 0:
             clearance = ctx.front_clearance_cm
             threshold = cfg.ultrasonic.front_clearance_cm
             if clearance is None:
-                clearance = cfg.ultrasonic.max_range_cm
+                return reject("forward sonar unknown; motion refused")
             if clearance < threshold:
                 return reject(f"forward obstacle at {clearance:.0f}cm < {threshold:.0f}cm")
         elif avg_duty < 0:
             clearance = ctx.rear_clearance_cm
             threshold = cfg.ultrasonic.rear_clearance_cm
             if clearance is None:
-                clearance = cfg.ultrasonic.max_range_cm
+                return reject("rear sonar unknown; motion refused")
             if clearance < threshold:
                 return reject(f"rear obstacle at {clearance:.0f}cm < {threshold:.0f}cm")
 

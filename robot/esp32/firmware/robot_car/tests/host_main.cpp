@@ -186,6 +186,16 @@ static void runLoop(MockHal& hal, pie::RobotBrain& brain) {
     brain.loop();
 }
 
+// Settle-spaced loops so every sensor receives its first measurement. The
+// fail-closed sonar rule refuses motion until ALL four report valid, so tests
+// that expect a motor ACK must prime the full sweep first.
+static void primeSonars(MockHal& hal, pie::RobotBrain& brain) {
+    for (int i = 0; i < FW_SONAR_COUNT; ++i) {
+        hal.advance(50);
+        runLoop(hal, brain);
+    }
+}
+
 static void testBrain() {
     MockHal hal;
     pie::RobotBrain brain(hal);
@@ -203,6 +213,9 @@ static void testBrain() {
     runLoop(hal, brain);
     frames = decodeAll(hal.tx);
     CHECK(frames.size() == 1 && frames[0].frame_type == pie::FT_ACK);
+
+    // 2b. Prime every sonar (fail-closed: motion requires all four valid).
+    primeSonars(hal, brain);
 
     // 3. Valid MOTOR -> ACK, duties applied.
     sendFrame(hal, encode(pie::FT_MOTOR, 3, {40, -25, 0}));
@@ -301,6 +314,72 @@ static void testBrain() {
     CHECK(!brain.obstacleStopActive());
 }
 
+static void testSonarFailClosed() {
+    MockHal hal;
+    pie::RobotBrain brain(hal);
+    brain.setup();
+
+    // 1. HEARTBEAT live, full sweep primed with all-valid clear readings:
+    //    motion approved (> 15 cm threshold -> no obstacle hold).
+    sendFrame(hal, encode(pie::FT_HEARTBEAT, 1, {}));
+    runLoop(hal, brain);
+    primeSonars(hal, brain);
+    CHECK(hal.sonar_calls >= FW_SONAR_COUNT);
+    sendFrame(hal, encode(pie::FT_MOTOR, 2, {20, 20, 0}));
+    runLoop(hal, brain);
+    auto frames = decodeAll(hal.tx);
+    CHECK(frames.size() == 1 && frames[0].frame_type == pie::FT_ACK);
+    CHECK(!brain.sonarFaultActive());
+    CHECK(!brain.obstacleStopActive());
+
+    // 2. A single sensor timing out -> SONAR_TIMEOUT -> invalid -> fault.
+    hal.sonar_vals = {pie::SONAR_TIMEOUT, 100, 100, 100};
+    primeSonars(hal, brain);
+    CHECK(brain.sonarFaultActive());
+
+    // 3. SONAR_ALL echoes the fault: sensor 0 = 0xFFFF, bitmap bit 0 clear.
+    sendFrame(hal, encode(pie::FT_SONAR_ALL, 3, {}));
+    runLoop(hal, brain);
+    frames = decodeAll(hal.tx);
+    CHECK(frames.size() == 1 && frames[0].frame_type == pie::FT_SONAR_RESP);
+    CHECK(frames[0].payload_len == 9);
+    CHECK((frames[0].payload[0] == 0xFF) && (frames[0].payload[1] == 0xFF));
+    CHECK((frames[0].payload[8] & 0x01) == 0);          // sensor 0 invalid
+    CHECK((frames[0].payload[8] & 0x0E) == 0x0E);       // sensors 1..3 valid
+
+    // 4. STATUS flags SF_SONAR_FAULT.
+    sendFrame(hal, encode(pie::FT_STATUS, 4, {}));
+    runLoop(hal, brain);
+    frames = decodeAll(hal.tx);
+    CHECK(frames.size() == 1 && frames[0].frame_type == pie::FT_STATUS);
+    CHECK((frames[0].payload[0] & pie::SF_SONAR_FAULT) != 0);
+
+    // 5. MOTOR while the sonar safety hold is active -> NACK + brake.
+    sendFrame(hal, encode(pie::FT_MOTOR, 5, {20, 20, 0}));
+    runLoop(hal, brain);
+    frames = decodeAll(hal.tx);
+    CHECK(frames.size() == 1 && frames[0].frame_type == pie::FT_NACK);
+    CHECK(hal.brake_l && hal.brake_r);
+
+    // 6. Recovery: all sensors valid again -> fault clears, motion approved.
+    hal.sonar_vals = {100, 100, 100, 100};
+    primeSonars(hal, brain);
+    sendFrame(hal, encode(pie::FT_MOTOR, 6, {15, 15, 0}));
+    runLoop(hal, brain);
+    frames = decodeAll(hal.tx);
+    CHECK(frames.size() == 1 && frames[0].frame_type == pie::FT_ACK);
+    CHECK(!brain.sonarFaultActive());
+
+    // 7. Valid but <= 15 cm -> obstacle hold regardless of the fault rule.
+    hal.sonar_vals = {10, 10, 10, 10};
+    primeSonars(hal, brain);
+    CHECK(brain.obstacleStopActive());
+    sendFrame(hal, encode(pie::FT_MOTOR, 7, {10, 10, 0}));
+    runLoop(hal, brain);
+    frames = decodeAll(hal.tx);
+    CHECK(frames.size() == 1 && frames[0].frame_type == pie::FT_NACK);
+}
+
 static void testDiagAndTelemetry() {
     MockHal hal;
     pie::RobotBrain brain(hal);
@@ -368,6 +447,7 @@ int main() {
     testWatchdog();
     testMotorClamp();
     testBrain();
+    testSonarFailClosed();
     testDiagAndTelemetry();
 
     // Python cross-check stream: "ENC <type> <seq> <hex>". The pytest wrapper

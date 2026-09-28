@@ -139,3 +139,78 @@ def test_firmware_encode_matches_python_reference(firmware_binary: Path) -> None
         )
     # Make sure every logged vector was asserted.
     assert set(logged) == {(t, s) for t, s, _ in _encoded_vectors()}
+
+
+# --------------------------------------------------------------------------- #
+# HC-SR04 bring-up (static source audit) — see docs/HARDWARE_BASELINE.md.
+# --------------------------------------------------------------------------- #
+# The approved map is repeated here deliberately: it is the *tested* contract
+# that hardware.yaml -> wiring.h -> arduino_hal.cpp must agree on.
+APPROVED_SONAR_MAP: list[tuple[str, int, int]] = [
+    ("front_left", 4, 6),      # TRIG GPIO4, ECHO GPIO6, 45° outward
+    ("front_center", 16, 17),  # TRIG GPIO16, ECHO GPIO17, 0° straight ahead
+    ("front_right", 18, 5),    # TRIG GPIO18, ECHO GPIO5, 45° outward
+    ("rear", 21, 7),           # TRIG GPIO21, ECHO GPIO7, straight backward
+]
+
+
+def _read(path: Path) -> str:
+    return path.read_text(encoding="utf-8")
+
+
+def test_sonar_pinmode_configuration() -> None:
+    """The Arduino HAL must drive TRIG as OUTPUT and sample ECHO as INPUT."""
+    src = _read(SRC_DIR / "arduino_hal.cpp")
+    for i, (label, _, _) in enumerate(APPROVED_SONAR_MAP):
+        trig_macro = f"FW_SONAR_TRIG_{i}"
+        echo_macro = f"FW_SONAR_ECHO_{i}"
+        # Only coverage we can get host-side: the file must contain the exact
+        # pinMode calls. Real pin behaviour is exercised on-device.
+        assert f"pinMode({trig_macro}, OUTPUT)" in src, f"{label} TRIG {trig_macro} not OUTPUT"
+        assert f"pinMode({echo_macro}, INPUT)" in src, f"{label} ECHO {echo_macro} not INPUT"
+        assert f"digitalWrite({trig_macro}, LOW)" in src, f"{label} TRIG {trig_macro} not idle-LOW"
+
+
+def test_sonar_pinmap_matches_approved_map() -> None:
+    """wiring.h tuples must exactly match the approved FL/FC/FR/Rear map."""
+    wiring = _read(FIRMWARE / "config" / "wiring.h")
+    for i, (label, trig, echo) in enumerate(APPROVED_SONAR_MAP):
+        assert f"#define FW_SONAR_TRIG_{i} {trig}" in wiring, f"{label} TRIG"
+        assert f"#define FW_SONAR_ECHO_{i} {echo}" in wiring, f"{label} ECHO"
+
+
+def test_sonar_pinmap_matches_hardware_yaml() -> None:
+    """hardware.yaml (single source of truth) must match the approved map."""
+    from app.config.loader import load_hardware_config
+
+    hw = load_hardware_config()
+    for label, trig, echo in APPROVED_SONAR_MAP:
+        mount = hw.controller.ultrasonic[label]
+        assert mount.trigger_pin == trig, f"{label} trigger"
+        assert mount.echo_pin == echo, f"{label} echo"
+
+
+def test_sonar_pins_have_no_gpio_conflicts() -> None:
+    """Every approved pin must be unique and not collide with other roles."""
+    used: list[int] = []
+    for _, trig, echo in APPROVED_SONAR_MAP:
+        used += [trig, echo]
+    assert len(used) == len(set(used)), f"duplicate sonar pin: {used}"
+
+    from app.config.loader import load_hardware_config
+
+    hw = load_hardware_config()
+    c = hw.controller
+    other = [
+        c.l298n.ena.pin,
+        c.l298n.in1.pin,
+        c.l298n.in2.pin,
+        c.l298n.enb.pin,
+        c.l298n.in3.pin,
+        c.l298n.in4.pin,
+        c.battery_adc_pin,
+        c.estop_button_pin,
+        c.status_led_pin,
+    ]
+    overlap = set(used) & set(other)
+    assert not overlap, f"sonar pins overlap other GPIO roles: {overlap}"
