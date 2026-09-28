@@ -293,6 +293,23 @@ Status: **HARDWARE VERIFIED (detection, 640x480 capture, motion pipeline @15fps)
 STILL `UNVERIFIED`: exposure tuning, higher resolutions, detection/report
 accuracy with known objects/people, long-run stability.
 
+## Autonomous navigation (Phase 3/5) — **SIMULATION-VERIFIED ONLY, NOT HARDWARE**
+
+The deterministic navigation subsystem (`app/navigation/`: map fusion, safe
+direction selection, state machine, waypoint engine; `NavigationController`
+route/tick wiring; `piebot sim-nav` demo) is implemented and verified entirely
+in simulation — 261 pytest cases pass, all  10 required obstacle scenarios
+covered, but **no wheeled robot run has happened**. Per AGENTS.md it MUST NOT be
+reported as hardware-complete until:
+
+- real sonar feeds from the four verified HC-SR04 into `SectorMap`,
+- an odometry-backed `Pose` replaces the simulated dead-reckoning,
+- the 10 obstacle/sensor/comm-loss/estop/stuck scenarios are run live,
+- a wheeled route drives the real esp32 chain on a stand first.
+
+All `resolve_route()` waypoint coordinates (`w1..w3`, `row-a/b`, `dock`) are
+SIMULATED placeholder metres with no floorplan behind them.
+
 ## Known conflict
 
 `/dev/ttyS0` is owned by the Pi's serial console (agetty). Wiring the ESP32 to

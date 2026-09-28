@@ -28,6 +28,14 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("ollama-smoke", help="probe a local Ollama instance")
     sub.add_parser("hardware-test", help="hardware-test placeholder (requires the Pi + ESP32)")
 
+    sim_nav = sub.add_parser(
+        "sim-nav", help="simulated autonomous waypoint navigation (no real motors)"
+    )
+    sim_nav.add_argument("--cycles", type=int, default=300,
+                        help="max decision cycles before forcing a stop")
+    sim_nav.add_argument("--json", action="store_true",
+                        help="emit final route summary as JSON")
+
     camera = sub.add_parser("camera", help="camera and vision diagnostics")
     camera.add_argument("action", choices=["test", "snapshot", "stream", "vision"],
                         help="camera test / snapshot / stream / vision diagnostics")
@@ -135,6 +143,78 @@ def cmd_demo(args: argparse.Namespace) -> int:
     link.close()
     sim.close()
     return 0
+
+
+def cmd_sim_nav(args: argparse.Namespace) -> int:
+    """Simulated autonomous waypoint navigation (no real motors).
+
+    Runs the exact MISSION -> NAVIGATION -> SAFETY -> ESP32 chain used in
+    production over the simulated ESP32/gate stack. A scripted obstacle field
+    exercises reverse-safety and forward driving; everything here is SIMULATED.
+    """
+    import json
+
+    from app.config.loader import load_hardware_config, load_robot_config
+    from app.controllers.registry import build_controllers
+    from app.hardware.base import DistanceSample, UltrasonicScan
+    from app.hardware.factory import build_hardware
+    from app.navigation.models import Waypoint
+
+    config = load_robot_config()
+    hw_config = load_hardware_config()
+    hardware = build_hardware(config, hw_config)
+    registry = build_controllers(config, hw_config, hardware)
+    registry.start()
+
+    nav = registry.navigation
+    nav.route([
+        Waypoint(label="wp1", x_m=1.5, y_m=0.0),
+        Waypoint(label="wp2", x_m=2.5, y_m=0.0),
+    ])
+
+    def scan(front_cm: float, rear_cm: float = 300.0) -> UltrasonicScan:
+        samples = {
+            "front_left": DistanceSample("front_left", -45.0, 300.0, True),
+            "front_center": DistanceSample("front_center", 0.0, front_cm, True),
+            "front_right": DistanceSample("front_right", 45.0, 300.0, True),
+            "rear": DistanceSample("rear", 180.0, rear_cm, True),
+        }
+        return UltrasonicScan(samples=samples, simulated=True)
+
+    counts: dict[str, int] = {}
+    last_state, last_reason = "", ""
+    for cycle in range(args.cycles):
+        # Scripted world: obstacle straight ahead for the first 40 cycles
+        # (exercises reverse-safety), then clear to let the route complete.
+        front = 12.0 if cycle < 40 else 300.0
+        result = nav.tick(scan(front), dt=0.15)
+        counts[result.state.value] = counts.get(result.state.value, 0) + 1
+        last_state, last_reason = result.state.value, result.reason
+        if result.state.value in ("route_done", "stuck", "lost"):
+            break
+
+    summary = {
+        "simulated": True,
+        "route": ["wp1", "wp2"],
+        "final_state": last_state,
+        "final_reason": last_reason,
+        "state_counts": counts,
+        "pose_m": {"x": nav.engine.fsm.pose.x_m, "y": nav.engine.fsm.pose.y_m},
+        "gate_state": registry.motors.gate_state().value,
+        "motor_log": list(getattr(registry.esp32.link, "link", None).motor_log or ())[-6:],
+    }
+    if args.json:
+        print(json.dumps({k: v for k, v in summary.items() if k != "gate_state"},
+                         indent=2, default=str))
+    else:
+        print("sim-nav simulated route complete: wp1 -> wp2")
+        print(f"final state : {last_state} ({last_reason})")
+        print(f"transitions : {counts}")
+        print(f"pose (sim)  : x={nav.engine.fsm.pose.x_m:.2f} y={nav.engine.fsm.pose.y_m:.2f}")
+        print("NOTE: all values above are SIMULATED (no motors moved).")
+    registry.stop()
+    hardware.safe_shutdown()
+    return 0 if last_state == "route_done" else 1
 
 
 def cmd_ollama_smoke(args: argparse.Namespace) -> int:  # noqa: ARG001
@@ -265,6 +345,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "ollama-smoke": cmd_ollama_smoke,
         "hardware-test": cmd_hardware_test,
         "camera": cmd_camera,
+        "sim-nav": cmd_sim_nav,
     }
     return handlers[args.command](args)
 

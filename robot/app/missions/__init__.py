@@ -1,7 +1,12 @@
 """Missions: planner (intent -> plan) and persistent JSON mission memory."""
 
 from app.missions.memory import MissionMemory, MissionRecord
-from app.missions.planner import MissionPlan, MissionPlanner, UnsupportedMissionError
+from app.missions.planner import (
+    MissionPlan,
+    MissionPlanner,
+    UnsupportedMissionError,
+    resolve_route,
+)
 
 __all__ = [
     "MissionMemory",
@@ -9,4 +14,5 @@ __all__ = [
     "MissionPlanner",
     "MissionRecord",
     "UnsupportedMissionError",
+    "resolve_route",
 ]

@@ -126,6 +126,32 @@ class VisionConfig(BaseModel):
     reconnect_attempts: int = 3
 
 
+class NavigationConfig(BaseModel):
+    """Autonomous navigation tunables (app.navigation).
+
+    The navigation layer NEVER emits motor duty values; it emits velocity
+    intent (LinearAngular) that still has to pass the safety gate. Obstacle
+    clearances can be more conservative than the gate's — this layer refuses
+    to *plan* motion the gate would veto, rather than relying on the gate for
+    everything (defence in depth).
+    """
+
+    enabled: bool = False
+    forward_speed_mps: float = 0.2
+    reverse_speed_mps: float = 0.12
+    turn_speed_rps: float = 0.5
+    nav_clearance_cm: float = 30.0       # planner refuses to head into anything closer
+    waypoint_tolerance_m: float = 0.2
+    waypoint_timeout_s: float = 10.0     # per-waypoint ETA deadline
+    stuck_window_s: float = 3.0          # no progress for this long -> stuck
+    stuck_progress_m: float = 0.05       # moved < this in the window -> stuck
+    recover_attempts: int = 2
+    recover_time_s: float = 2.0          # each recovery maneuver duration
+    sensor_max_age_s: float = 1.0        # sonar older than this is stale
+    scan_interval_s: float = 0.15
+    route_idle_ms: int = 50              # nav loop cadence when awaiting work
+
+
 class RobotConfig(BaseModel):
     """Top-level runtime configuration (configs/robot.default.yaml)."""
 
@@ -141,6 +167,7 @@ class RobotConfig(BaseModel):
     commands: CommandConfig = Field(default_factory=CommandConfig)
     health: HealthConfig = Field(default_factory=HealthConfig)
     vision: VisionConfig = Field(default_factory=VisionConfig)
+    navigation: NavigationConfig = Field(default_factory=NavigationConfig)
 
 
 # --------------------------------------------------------------------------- #

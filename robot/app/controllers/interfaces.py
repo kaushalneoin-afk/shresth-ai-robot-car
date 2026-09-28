@@ -20,6 +20,7 @@ from app.diagnostics.battery import BatteryHealth
 from app.diagnostics.health_monitor import HealthReport
 from app.hardware.base import UltrasonicScan
 from app.missions import MissionPlan, MissionRecord
+from app.navigation.models import NavResult, Waypoint
 from app.safety.models import GateDecision, GateState, LinearAngular, SafetyContext
 
 
@@ -202,6 +203,21 @@ class NavigationController(Controller):
 
     @abstractmethod
     def drive(self, target: LinearAngular, ctx: SafetyContext | None = None) -> GateDecision:
+        raise NotImplementedError
+
+    @abstractmethod
+    def route(self, waypoints: list[Waypoint]) -> None:
+        """Load an ordered waypoint route (phase 5 autonomous navigation)."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def tick(
+        self,
+        scan: UltrasonicScan | None = None,
+        perception: dict | None = None,
+        dt: float = 0.15,
+    ) -> NavResult:
+        """Run one navigation decision cycle (velocity intent via gates)."""
         raise NotImplementedError
 
 

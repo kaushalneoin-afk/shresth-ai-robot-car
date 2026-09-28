@@ -10,6 +10,7 @@ and is available on `hardware.motors`.
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Callable
 
 from app.ai.intent import UserIntent
@@ -35,6 +36,8 @@ from app.hardware.base import BatteryMonitor as BatteryBackend
 from app.hardware.base import Camera, UltrasonicArray, UltrasonicScan
 from app.missions.memory import MissionMemory, MissionRecord
 from app.missions.planner import MissionPlan, MissionPlanner
+from app.navigation.engine import NavigationEngine
+from app.navigation.models import NavResult, Waypoint
 from app.navigation.obstacles import choose_avoid_action
 from app.perception.vision.pipeline import VisionPipeline, build_pipeline
 from app.safety.models import GateDecision, GateState, LinearAngular, SafetyContext
@@ -334,10 +337,12 @@ class SimNavigationController(NavigationController):
         config: RobotConfig,
         motor: MotorController,
         ultrasonic: UltrasonicController,
+        clock=time.monotonic,
     ) -> None:
         self.config = config
         self.motor = motor
         self.ultrasonic = ultrasonic
+        self.engine = NavigationEngine(config.navigation, motor, clock=clock)
 
     def start(self) -> None:
         return None
@@ -360,6 +365,21 @@ class SimNavigationController(NavigationController):
 
     def drive(self, target: LinearAngular, ctx: SafetyContext | None = None) -> GateDecision:
         return self.motor.set_velocity(target, ctx)
+
+    # -- phase 5 autonomous navigation ------------------------------------- #
+
+    def route(self, waypoints: list[Waypoint]) -> None:
+        self.engine.load_route(waypoints)
+
+    def tick(
+        self,
+        scan: UltrasonicScan | None = None,
+        perception: dict | None = None,
+        dt: float = 0.15,
+    ) -> NavResult:
+        if scan is None:
+            scan = self.ultrasonic.scan()
+        return self.engine.tick(scan, perception, dt=dt)
 
 
 class SimMissionController(MissionController):

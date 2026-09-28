@@ -72,3 +72,22 @@ vision:
   confidence_threshold: 0.4
   scene_interval_s: 1.0
   reconnect_attempts: 3
+
+# Autonomous navigation (phase 5). `enabled` turns the waypoint state machine
+# on; it NEVER bypasses the safety gate (velocity intent still passes through
+# SAFETY -> ESP32). Distances are planner-side, more conservative than the gate.
+navigation:
+  enabled: false
+  forward_speed_mps: 0.2
+  reverse_speed_mps: 0.12
+  turn_speed_rps: 0.5
+  nav_clearance_cm: 30.0
+  waypoint_tolerance_m: 0.2
+  waypoint_timeout_s: 10.0
+  stuck_window_s: 3.0
+  stuck_progress_m: 0.05
+  recover_attempts: 2
+  recover_time_s: 2.0
+  sensor_max_age_s: 1.0
+  scan_interval_s: 0.15
+  route_idle_ms: 50

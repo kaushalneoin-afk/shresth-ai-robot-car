@@ -132,6 +132,48 @@ Status legend: `DONE` (verified by a run in session), `STUB` (imports, untested)
 - Obstacle-avoidance + waypoints wired to `MotionPrimitives` -> `MotorService`.
 - Voice I/O and touchscreen UI on the 7" display.
 
+### Phase 3 completed items (deterministic autonomous navigation — SIMULATED/UNVERIFIED)
+
+- [x] **DONE (sim only)** Navigation data models `app/navigation/models.py`:
+      `Waypoint`, `Pose` (labelled dead-reckoned, simulated), `SectorMap`
+      (front_left/front/front_right/rear), `ObstacleEvidence`, `NavResult`,
+      `NavState` (idle/awaiting/driving/turning/avoiding/reversing/recovering /
+      stuck/waypoint_arrived/route_done/estop/lost/stopped).
+- [x] **DONE (sim only)** Sensor fusion `app/navigation/map.py`: builds the map
+      from sonar (`front_center` label mapping) plus vision bboxes mapped to
+      sectors; unknown/out-of-range and stale readings are hazards, never
+      "clear"; conservative multi-source fusion (closest wins).
+- [x] **DONE (sim only)** Safe direction selection `app/navigation/decider.py`:
+      deterministic policy (drive when all front sectors open -> turn toward a
+      genuinely open flank -> drive the open center gap -> reverse only if rear
+      clear -> stuck); `stuck` for stale/unknown data. Never chooses motion into
+      a closed/stale sector.
+- [x] **DONE (sim only)** State machine `app/navigation/state.py`: waypoint
+      ETA timeouts, stuck window (no-progress detection), recovery attempts,
+      route metrics.
+- [x] **DONE (sim only)** Orchestration `app/navigation/engine.py`:
+      MISSION -> NAVIGATION -> SAFETY -> ESP32 via the injected MotorController
+      (the only motor boundary). Emergency stop on lost heartbeat / low
+      battery; gate refusals become an explicit `stopped` cycle; pose advanced
+      only by the post-gate commanded intent.
+- [x] **DONE (sim only)** Wiring: `NavigationController.route()/tick()` on the
+      interface + `SimNavigationController` (backed by the engine);
+      `resolve_route()` maps `MissionPlan.waypoint` labels to concrete
+      `Waypoint` coordinates (SIMULATED placeholder coords, replaced when real
+      odometry/floorplan lands).
+- [x] **DONE (sim only)** CLI `piebot sim-nav [--cycles N] [--json]`: end-to-end
+      simulated route (obstacle phase -> reverse/turn -> drive -> waypoint
+      arrived -> route_done) with explicit `SIMULATED` labelling.
+- [x] **DONE (sim only)** 19 new navigation tests cover all 10 required
+      scenarios (obstacle ahead/left/right/behind, multiple obstacles, sensor
+      failure, stale sensor data, ESP32 comm loss, emergency stop, stuck robot)
+      plus mission->waypoint and registry wiring. **261 pytest cases pass**;
+      `ruff check .` clean (run in-session).
+- [ ] **REQUIRED BEFORE CLAIMING COMPLETE** Physical testing on the real robot
+      (wheeled run on a bench stand first): real sonar feeds, odometry-backed
+      pose, test all 10 scenarios live. Until then, autonomous navigation is
+      SIMULATION-VERIFIED only and must not be presented as hardware-complete.
+
 ## Phase 4 — Polish
 
 - Real Ollama on the Pi (or remote) feeding the deterministic intent layer.
