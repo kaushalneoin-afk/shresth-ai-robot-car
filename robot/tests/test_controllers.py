@@ -1,0 +1,191 @@
+"""Tests for the controller registry and the simulated controllers."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from app.config.loader import load_hardware_config, load_robot_config
+from app.config.models import RobotConfig
+from app.controllers.interfaces import (
+    AIController,
+    AudioController,
+    BatteryMonitor,
+    CameraController,
+    DisplayController,
+    Esp32Controller,
+    MissionController,
+    MotorController,
+    NavigationController,
+    UltrasonicController,
+)
+from app.controllers.registry import ControllerRegistry, build_controllers
+from app.core.event_bus import EventBus
+from app.hardware.base import HardwareUnavailableError
+from app.hardware.factory import HardwareBundle, build_hardware
+from app.safety.models import GateState, LinearAngular
+
+
+def build_registry(tmp_path: Path, mode: str = "dev") -> tuple[ControllerRegistry, RobotConfig]:
+    config = load_robot_config()
+    config.mode = mode
+    hardware_config = load_hardware_config()
+    hardware: HardwareBundle = build_hardware(config, hardware_config)
+    bus = EventBus()
+    registry = build_controllers(config, hardware_config, hardware, bus, tmp_path)
+    registry.start()
+    return registry, config
+
+
+class TestRegistryComposition:
+    def test_ten_interfaces_present(self, tmp_path: Path) -> None:
+        registry, _ = build_registry(tmp_path)
+        assert isinstance(registry.motors, MotorController)
+        assert isinstance(registry.ultrasonic, UltrasonicController)
+        assert isinstance(registry.battery, BatteryMonitor)
+        assert isinstance(registry.camera, CameraController)
+        assert isinstance(registry.audio, AudioController)
+        assert isinstance(registry.display, DisplayController)
+        assert isinstance(registry.esp32, Esp32Controller)
+        assert isinstance(registry.navigation, NavigationController)
+        assert isinstance(registry.mission, MissionController)
+        assert isinstance(registry.ai, AIController)
+        registry.stop()
+
+    def test_all_controllers_simulated(self, tmp_path: Path) -> None:
+        registry, _ = build_registry(tmp_path)
+        assert registry.simulated is True
+        assert all(controller.simulated for controller in registry._controllers)
+        registry.stop()
+
+    def test_hardware_mode_refuses_on_non_linux(self, tmp_path: Path) -> None:
+        config = load_robot_config()
+        config.mode = "hardware-test"
+        hardware_config = load_hardware_config()
+        with pytest.raises(HardwareUnavailableError, match="Linux host"):
+            build_hardware(config, hardware_config)
+
+
+class TestMotorController:
+    def test_move_approved_and_stop(self, tmp_path: Path) -> None:
+        registry, _ = build_registry(tmp_path)
+        decision = registry.motors.set_velocity(LinearAngular(linear_mps=0.3))
+        assert decision.approved
+        assert registry.motors.gate_state() is GateState.ARMED
+        # controller ramp: 0.3 m/s -> 30 duty, ramped 6/cycle @ dt=0.1
+        assert registry.esp32.last_motor == (6, 6, False)
+        registry.motors.stop()
+        registry.stop()
+
+    def test_estop_latches_gate(self, tmp_path: Path) -> None:
+        registry, _ = build_registry(tmp_path)
+        registry.motors.emergency_stop("test", "obstacle")
+        assert registry.motors.gate_state() is GateState.ESTOP
+        decision = registry.motors.set_velocity(LinearAngular(linear_mps=0.3))
+        assert not decision.approved
+        registry.stop()
+
+    def test_obstacle_veto(self, tmp_path: Path) -> None:
+        registry, _ = build_registry(tmp_path)
+        registry.ultrasonic.backend.set_scenario({"front_center": 5.0})
+        decision = registry.motors.set_velocity(LinearAngular(linear_mps=0.3))
+        assert not decision.approved
+        assert "obstacle" in decision.reason
+        registry.stop()
+
+
+class TestSensorControllers:
+    def test_ultrasonic_scan(self, tmp_path: Path) -> None:
+        registry, _ = build_registry(tmp_path)
+        scan = registry.ultrasonic.scan()
+        assert scan.front_clearance_cm() is not None
+        assert feed_labels(registry) == 4
+        registry.stop()
+
+    def test_battery_reading(self, tmp_path: Path) -> None:
+        registry, _ = build_registry(tmp_path)
+        assert registry.battery.read_mv() == 7_800
+        assert registry.battery.ok() is True
+        registry.stop()
+
+    def test_camera_grab_is_simulated(self, tmp_path: Path) -> None:
+        registry, _ = build_registry(tmp_path)
+        frame = registry.camera.grab()
+        assert frame["source"] == "simulated"
+        assert frame["ok"] is True
+        registry.stop()
+
+    def test_esp32_controller(self, tmp_path: Path) -> None:
+        registry, _ = build_registry(tmp_path)
+        assert registry.esp32.ping() is True
+        assert registry.esp32.heartbeat_ok() is True
+        assert registry.esp32.read_battery_mv() == 7_800
+        assert set(registry.esp32.read_sonar()) == {"front_left", "front_center",
+                                                    "front_right", "rear"}
+        registry.stop()
+
+
+class TestAudioDisplay:
+    def test_announce_and_listen(self, tmp_path: Path) -> None:
+        registry, _ = build_registry(tmp_path)
+        registry.audio.announce("hello")
+        registry.display.show("hello")
+        assert registry.audio.listen() is None
+        registry.stop()
+
+
+class TestNavigationController:
+    def test_avoid_and_path_clear(self, tmp_path: Path) -> None:
+        registry, _ = build_registry(tmp_path)
+        assert registry.navigation.path_clear("front") is True
+        registry.ultrasonic.backend.set_scenario({"front_center": 5.0, "front_left": 3.0})
+        assert registry.navigation.path_clear("front") is False
+        decision = registry.navigation.drive(LinearAngular(linear_mps=0.2))
+        assert not decision.approved
+        registry.stop()
+
+    def test_avoid_action_returns_intent(self, tmp_path: Path) -> None:
+        registry, _ = build_registry(tmp_path)
+        intent = registry.navigation.avoid_action()
+        assert isinstance(intent, LinearAngular)
+        registry.stop()
+
+
+class TestMissionAndAI:
+    def test_mission_plan_and_record(self, tmp_path: Path) -> None:
+        registry, _ = build_registry(tmp_path)
+        plan = registry.mission.plan(registry.ai.understand("patrol the dock"))
+        assert plan.mission in ("patrol", "mission")
+        record = registry.mission.record("rec-1", "patrol")
+        assert record.mission == "patrol"
+        assert len(registry.mission.records()) == 1
+        registry.stop()
+
+    def test_ai_understand_and_generate(self, tmp_path: Path) -> None:
+        registry, _ = build_registry(tmp_path)
+        intent = registry.ai.understand("emergency stop now")
+        assert intent.action == "estop"
+        # TEXT ONLY: generation is guarded by intent re-parse, never motor output.
+        # A stub keeps the test hermetic (no local Ollama dependency).
+        from app.ai.intent import IntentProcessor
+        from app.controllers.simulated import SimAIController
+
+        class StubOllama:
+            def ping(self) -> None:
+                return None
+
+            def generate(self, *args, **kwargs) -> str:
+                return "pillow said: beep"
+
+            def list_models(self) -> list[str]:
+                return ["pillow"]
+
+        ai = SimAIController(IntentProcessor(), ollama=StubOllama())
+        assert ai.understand("emergency stop now").action == "estop"
+        assert ai.generate("say hello") == "pillow said: beep"
+        registry.stop()
+
+
+def feed_labels(registry: ControllerRegistry) -> int:
+    return len(registry.ultrasonic.scan().samples)

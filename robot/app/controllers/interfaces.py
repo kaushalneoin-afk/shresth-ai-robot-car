@@ -1,0 +1,225 @@
+"""Clean controller interfaces (Phase 1 abstraction layer).
+
+These are the *application-level* controllers a feature teams against. They
+sit on top of the phase-0 core (deterministic controller, safety gate, ESP32
+link, simulation backends) and are the only layer mission/voice/web/AI code
+may touch. Every implementation labels its data simulated vs real.
+
+Interfaces here — in dependency order:
+  Controller, MotorController, UltrasonicController, BatteryMonitor,
+  CameraController, AudioController, DisplayController, Esp32Controller,
+  NavigationController, MissionController, AIController
+"""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+
+from app.ai.intent import UserIntent
+from app.diagnostics.battery import BatteryHealth
+from app.diagnostics.health_monitor import HealthReport
+from app.hardware.base import UltrasonicScan
+from app.missions import MissionPlan, MissionRecord
+from app.safety.models import GateDecision, GateState, LinearAngular, SafetyContext
+
+
+class Controller(ABC):
+    """Common lifecycle for every application controller."""
+
+    name: str = "controller"
+    simulated: bool = True
+
+    @abstractmethod
+    def start(self) -> None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def stop(self) -> None:
+        raise NotImplementedError
+
+
+class MotorController(Controller):
+    """The ONLY entry point for velocity intent in the whole application.
+
+    Velocity (m/s + rad/s) -> deterministic controller -> safety gate ->
+    ESP32. There is deliberately no raw-duty or GPIO escape from this layer.
+    """
+
+    @abstractmethod
+    def set_velocity(
+        self, target: LinearAngular, ctx: SafetyContext | None = None
+    ) -> GateDecision:
+        raise NotImplementedError
+
+    @abstractmethod
+    def stop(self) -> None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def emergency_stop(self, source: str, reason: str) -> None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def gate_state(self) -> GateState:
+        raise NotImplementedError
+
+    @abstractmethod
+    def last_decision(self) -> GateDecision | None:
+        raise NotImplementedError
+
+
+class UltrasonicController(Controller):
+    """Sonar array as a controller: scans and clearance helpers."""
+
+    @abstractmethod
+    def scan(self) -> UltrasonicScan:
+        raise NotImplementedError
+
+    @abstractmethod
+    def front_clearance_cm(self) -> float | None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def rear_clearance_cm(self) -> float | None:
+        raise NotImplementedError
+
+
+class BatteryMonitor(Controller):
+    """Current battery state plus safety classification."""
+
+    @abstractmethod
+    def read_mv(self) -> int | None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def health(self) -> BatteryHealth:
+        raise NotImplementedError
+
+    @abstractmethod
+    def ok(self) -> bool:
+        """True only when the battery is safely above every threshold."""
+        raise NotImplementedError
+
+
+class CameraController(Controller):
+    @abstractmethod
+    def grab(self) -> dict:
+        raise NotImplementedError
+
+    @abstractmethod
+    def close(self) -> None:
+        raise NotImplementedError
+
+
+class AudioController(Controller):
+    """TTS/ASR boundaries. Language only — never motion."""
+
+    @abstractmethod
+    def announce(self, text: str) -> None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def listen(self, timeout_s: float = 5.0) -> str | None:
+        """Transcribed text or None when nothing understood."""
+        raise NotImplementedError
+
+
+class DisplayController(Controller):
+    @abstractmethod
+    def show(self, text: str, level: str = "info") -> None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def clear(self) -> None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def render_report(self, report: HealthReport) -> None:
+        raise NotImplementedError
+
+
+class Esp32Controller(Controller):
+    """The ESP32 link from the application layer. No raw frames escape here."""
+
+    @abstractmethod
+    def ping(self) -> bool:
+        raise NotImplementedError
+
+    @abstractmethod
+    def heartbeat_ok(self) -> bool:
+        raise NotImplementedError
+
+    @abstractmethod
+    def read_battery_mv(self) -> int:
+        raise NotImplementedError
+
+    @abstractmethod
+    def read_sonar(self) -> dict:
+        raise NotImplementedError
+
+    @abstractmethod
+    def request_estop(self) -> None:
+        raise NotImplementedError
+
+
+class NavigationController(Controller):
+    """Deterministic avoidance and primitives; plans intents, never duties."""
+
+    @abstractmethod
+    def avoid_action(self) -> LinearAngular:
+        raise NotImplementedError
+
+    @abstractmethod
+    def path_clear(self, direction: str) -> bool:
+        raise NotImplementedError
+
+    @abstractmethod
+    def drive(self, target: LinearAngular, ctx: SafetyContext | None = None) -> GateDecision:
+        raise NotImplementedError
+
+
+class MissionController(Controller):
+    """Structured intent -> plan, plus persistent mission records."""
+
+    @abstractmethod
+    def plan(self, intent: UserIntent) -> MissionPlan:
+        raise NotImplementedError
+
+    @abstractmethod
+    def record(self, mission_id: str, mission: str, detail: dict | None = None) -> MissionRecord:
+        raise NotImplementedError
+
+    @abstractmethod
+    def records(self) -> list[MissionRecord]:
+        raise NotImplementedError
+
+
+class AIController(Controller):
+    """AI layer: TEXT ONLY. It can never emit motor values (see AGENTS.md)."""
+
+    @abstractmethod
+    def understand(self, text: str) -> UserIntent:
+        raise NotImplementedError
+
+    @abstractmethod
+    def generate(self, prompt: str, model: str = "", system: str | None = None) -> str:
+        raise NotImplementedError
+
+    @abstractmethod
+    def llm_available(self) -> bool:
+        raise NotImplementedError
+
+
+__all__ = [
+    "AIController",
+    "AudioController",
+    "BatteryMonitor",
+    "CameraController",
+    "Controller",
+    "DisplayController",
+    "Esp32Controller",
+    "MissionController",
+    "MotorController",
+    "NavigationController",
+    "UltrasonicController",
+]

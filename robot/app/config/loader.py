@@ -1,0 +1,86 @@
+"""Config loading: YAML -> pydantic, with env-var overrides.
+
+Resolution precedence (highest first):
+  1. explicit `path` argument
+  2. $ROBOT_CONFIG env var
+  3. `<project_root>/configs/<name>` where project root = robot/ (repo layout)
+  4. built-in defaults (safe, dev-mode)
+
+Mode (`dev` / `simulation` / `hardware-test`) can additionally be overridden
+with $ROBOT_MODE, which is the mechanism used by scripts and CI.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import yaml
+from pydantic import ValidationError
+
+from app.config.models import HardwareConfig, RobotConfig
+
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]  # robot/app/config -> robot/
+
+
+def get_project_root() -> Path:
+    return _PROJECT_ROOT
+
+
+def resolve_state_dir() -> Path:
+    """Persistent mission/state directory, gitignored, created on demand."""
+    path = Path(os.environ.get("ROBOT_STATE_DIR", str(_PROJECT_ROOT / "state")))
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _locate(name: str, explicit: str | os.PathLike | None) -> Path:
+    if explicit is not None:
+        chosen = Path(explicit)
+        if not chosen.is_file():
+            raise FileNotFoundError(f"config not found: {chosen}")
+        return chosen
+    from_env = os.environ.get("ROBOT_CONFIG_DIR")
+    candidates: list[Path] = []
+    if from_env:
+        candidates.append(Path(from_env) / name)
+    candidates.append(_PROJECT_ROOT / "configs" / name)
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    raise FileNotFoundError(
+        f"config {name!r} not found under configs/ (searched: {candidates})"
+    )
+
+
+def _parse_yaml(path: Path) -> dict:
+    with path.open("r", encoding="utf-8") as handle:
+        data = yaml.safe_load(handle) or {}
+    if not isinstance(data, dict):
+        raise ValueError(f"config {path} must be a YAML mapping")
+    return data
+
+
+def _enforce_mode(data: dict, default_mode: str) -> dict:
+    mode = os.environ.get("ROBOT_MODE", data.get("mode", default_mode))
+    data["mode"] = mode
+    return data
+
+
+def load_robot_config(path: str | os.PathLike | None = None) -> RobotConfig:
+    config_path = _locate("robot.default.yaml", path)
+    data = _parse_yaml(config_path)
+    _enforce_mode(data, default_mode="dev")
+    try:
+        return RobotConfig.model_validate(data)
+    except ValidationError as exc:
+        raise ValueError(f"invalid robot config {config_path}: {exc}") from exc
+
+
+def load_hardware_config(path: str | os.PathLike | None = None) -> HardwareConfig:
+    config_path = _locate("hardware.yaml", path)
+    data = _parse_yaml(config_path)
+    try:
+        return HardwareConfig.model_validate(data)
+    except ValidationError as exc:
+        raise ValueError(f"invalid hardware config {config_path}: {exc}") from exc

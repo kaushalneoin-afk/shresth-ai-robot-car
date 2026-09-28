@@ -1,0 +1,131 @@
+""" simulated/... -> mock backends used in dev & simulation modes.
+
+Every value produced here is explicitly `simulated=True` so no one can mistake
+it for hardware truth.
+"""
+
+from __future__ import annotations
+
+from app.hardware.base import (
+    BatteryMonitor,
+    Camera,
+    DistanceSample,
+    MotorDriver,
+    MotorState,
+    UltrasonicArray,
+    UltrasonicScan,
+)
+
+# --------------------------------------------------------------------------- #
+# Motors
+# --------------------------------------------------------------------------- #
+
+
+class MockMotorDriver(MotorDriver):
+    """No motors; records every command and validates its range like the ESP32 would."""
+
+    def __init__(self) -> None:
+        self._state = MotorState(left_duty=0, right_duty=0, brake=False, simulated=True)
+        self.history: list[dict] = []
+
+    def set_duty(self, left_duty: int, right_duty: int, brake: bool = False) -> None:
+        for duty in (left_duty, right_duty):
+            if not -100 <= duty <= 100:
+                raise ValueError(f"duty {duty} out of range [-100, 100]")
+        self._state = MotorState(left_duty, right_duty, brake, simulated=True)
+        self.history.append(
+            {"left": left_duty, "right": right_duty, "brake": brake, "simulated": True}
+        )
+
+    def stop(self) -> None:
+        self.set_duty(0, 0, brake=True)
+
+    def state(self) -> MotorState:
+        return self._state
+
+
+# --------------------------------------------------------------------------- #
+# Ultrasonic
+# --------------------------------------------------------------------------- #
+
+
+class MockUltrasonicArray(UltrasonicArray):
+    """Deterministic ultrasonic scenario, configurable for tests/demos."""
+
+    _LABELS = ("front_left", "front_center", "front_right", "rear")
+
+    def __init__(
+        self,
+        distances_cm: dict[str, float] | None = None,
+        angle_deg: dict[str, float] | None = None,
+    ) -> None:
+        self.distances_cm = distances_cm or {
+            "front_left": 120.0,
+            "front_center": 34.0,
+            "front_right": 85.0,
+            "rear": 200.0,
+        }
+        self.angle_deg = angle_deg or {
+            "front_left": -45.0,
+            "front_center": 0.0,
+            "front_right": 45.0,
+            "rear": 180.0,
+        }
+
+    @property
+    def labels(self) -> list[str]:
+        return list(self._LABELS)
+
+    def scan(self) -> UltrasonicScan:
+        return UltrasonicScan(
+            samples={
+                label: DistanceSample(
+                    label=label,
+                    angle_deg=self.angle_deg[label],
+                    distance_cm=self.distances_cm[label],
+                    simulated=True,
+                    note="simulated",
+                )
+                for label in self._LABELS
+            },
+            simulated=True,
+        )
+
+    def set_scenario(self, distances_cm: dict[str, float]) -> None:
+        self.distances_cm.update(distances_cm)
+
+
+# --------------------------------------------------------------------------- #
+# Battery / Camera
+# --------------------------------------------------------------------------- #
+
+
+class MockBatteryMonitor(BatteryMonitor):
+    def __init__(self, voltage_mv: int = 7_800) -> None:
+        self._voltage_mv = voltage_mv
+
+    def set_voltage(self, voltage_mv: int) -> None:
+        self._voltage_mv = voltage_mv
+
+    def read_mv(self) -> int | None:
+        return self._voltage_mv  # simulated value, documented as such upstream
+
+
+class MockCamera(Camera):
+    """No camera. Returns a well-labelled simulated frame placeholder."""
+
+    def __init__(self, width: int = 1280, height: int = 720) -> None:
+        self.width, self.height = width, height
+
+    def grab(self) -> dict:
+        return {
+            "ok": True,
+            "width": self.width,
+            "height": self.height,
+            "data": None,
+            "source": "simulated",
+            "note": "SIMULATED frame; real capture requires hardware-test mode",
+        }
+
+    def close(self) -> None:
+        return None

@@ -1,0 +1,60 @@
+# PieBot runtime configuration (validated by app.config.models.RobotConfig)
+# Mode is overridable at runtime: piebot --mode <dev|simulation|hardware-test>
+#                          or env:            ROBOT_MODE=<mode>
+
+mode: dev
+platform: pi4
+robot_name: piebot
+
+logging:
+  level: INFO
+  log_dir: logs
+  console: true
+  json_lines: false
+  max_bytes: 5000000
+  backup_count: 5
+
+motion:
+  max_duty: 100
+  max_forward_speed_mps: 1.0
+  max_reverse_speed_mps: 0.5
+  max_yaw_deg_s: 180.0
+  acceleration_duty_per_s: 60.0
+  deadzone_duty: 3
+
+# Calibration is PLACEHOLDER — measure on the real chassis during the
+# hardware-test phase and update HERE (never in source code).
+calibration:
+  duty_to_speed_slope_mps: 0.01
+  duty_to_speed_offset_mps: 0.0
+  track_width_m: 0.19
+  wheel_diameter_m: 0.065
+
+ultrasonic:
+  sample_interval_s: 0.1
+  max_range_cm: 400.0
+  front_clearance_cm: 25.0
+  rear_clearance_cm: 15.0
+  side_angle_deg: 45.0
+
+esp32:
+  port: /dev/ttyS0
+  baudrate: 115200
+  heartbeat_interval_s: 0.5
+  heartbeat_timeout_s: 2.0
+  rx_timeout_s: 0.5
+  retries: 3
+
+commands:
+  default_timeout_s: 10.0
+  move_timeout_s: 10.0
+  estop_ack_timeout_s: 1.0
+
+health:
+  sample_interval_s: 1.0
+  battery_interval_s: 5.0
+
+battery:
+  low_voltage_mv: 6600
+  critical_voltage_mv: 6200
+  full_voltage_mv: 8400

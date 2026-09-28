@@ -1,0 +1,151 @@
+"""Integration tests for the RobotRuntime end-to-end (simulation mode)."""
+
+from __future__ import annotations
+
+import time
+from pathlib import Path
+
+import pytest
+
+from app.config.environment import EnvironmentConfig
+from app.core.commands import RobotCommand
+from app.core.modes import RobotMode
+from app.core.state import RobotState
+from app.hardware.base import HardwareUnavailableError
+from app.main import RobotRuntime
+from app.safety.models import GateState
+
+
+@pytest.fixture
+def runtime(tmp_path: Path) -> RobotRuntime:
+    env = EnvironmentConfig(state_dir=tmp_path / "state")
+    runtime = RobotRuntime(env=env)
+    runtime.start()
+    yield runtime
+    runtime.shutdown(clean=True, reason="test teardown")
+
+
+class TestStartup:
+    def test_startup_enters_ready(self, runtime: RobotRuntime) -> None:
+        assert runtime.state.state is RobotState.READY
+        assert runtime.startup_ok is True
+        assert runtime.startup_report is not None
+        assert runtime.startup_report.all_ok is True
+
+    def test_startup_diagnostics_all_pass_in_sim(self, runtime: RobotRuntime) -> None:
+        report = runtime.startup_report
+        assert report is not None
+        names = [c.name for c in report.checks]
+        assert "config" in names and "esp32-link" in names and "battery" in names
+        assert report.failed == []
+
+    def test_boot_persisted(self, runtime: RobotRuntime, tmp_path: Path) -> None:
+        assert runtime.state_store.value.boot_count == 1
+        assert runtime.state_store.value.last_boot_mode == "dev"
+
+    def test_hardware_test_mode_refuses(self, tmp_path: Path) -> None:
+        env = EnvironmentConfig(state_dir=tmp_path / "state")
+        with pytest.raises(HardwareUnavailableError, match="Linux host"):
+            RobotRuntime(mode=RobotMode.HARDWARE_TEST, env=env)
+
+
+class TestCommandDispatch:
+    def test_move_approved_and_command_timeout_armed(self, runtime: RobotRuntime) -> None:
+        result = runtime.submit(RobotCommand.move(linear_mps=0.3))
+        assert result.ok
+        assert result.decision is not None and result.decision.approved
+        assert runtime.watchdogs.command.armed
+
+    def test_velocity_beyond_limit_rejected_before_gate(self, runtime: RobotRuntime) -> None:
+        result = runtime.submit(RobotCommand.move(linear_mps=999.0))
+        assert not result.ok
+        assert "exceeds forward limit" in result.detail
+
+    def test_stop_works(self, runtime: RobotRuntime) -> None:
+        runtime.submit(RobotCommand.move(linear_mps=0.3))
+        result = runtime.submit(RobotCommand.stop())
+        assert result.ok
+        assert not runtime.watchdogs.command.armed
+
+    def test_estop_latches_state_and_gate(self, runtime: RobotRuntime) -> None:
+        result = runtime.submit(RobotCommand.estop(reason="wall"))
+        assert result.ok
+        assert runtime.state.state is RobotState.ESTOP
+        assert runtime.registry.motors.gate_state() is GateState.ESTOP
+
+    def test_move_rejected_while_estop(self, runtime: RobotRuntime) -> None:
+        runtime.submit(RobotCommand.estop())
+        result = runtime.submit(RobotCommand.move(linear_mps=0.2))
+        assert not result.ok
+        assert "only ESTOP commands accepted" in result.detail
+
+    def test_mission_planning(self, runtime: RobotRuntime) -> None:
+        result = runtime.submit(RobotCommand.mission(text="patrol the dock"))
+        assert result.ok
+        assert result.plan is not None
+        assert result.plan["strategy"] == "waypoint-loop"
+
+    def test_unknown_mission_rejected(self, runtime: RobotRuntime) -> None:
+        result = runtime.submit(RobotCommand.mission(text="dance on the ceiling"))
+        assert not result.ok
+        assert "mission requires payload" in result.detail
+
+    def test_query_report(self, runtime: RobotRuntime) -> None:
+        result = runtime.submit(RobotCommand.query())
+        assert result.ok
+        assert result.plan is not None
+        assert result.plan["state"] == "ready"
+        assert "health" in result.plan
+
+    def test_command_result_event_published(self, runtime: RobotRuntime) -> None:
+        seen: list[dict] = []
+        runtime.bus.subscribe("command.result", lambda _t, p: seen.append(p))
+        runtime.submit(RobotCommand.stop())
+        assert seen[-1]["kind"] == "stop"
+        assert seen[-1]["ok"] is True
+
+
+class TestWatchdogIntegration:
+    def test_command_timeout_triggers_estop(self, runtime: RobotRuntime) -> None:
+        runtime.submit(RobotCommand.move(linear_mps=0.2))
+        assert runtime.watchdogs.command.armed
+        runtime.watchdogs.command._deadline = time.time() - 1.0  # force expiry
+        events = runtime.tick(0.05)
+        assert "watchdog-command" in events
+        assert runtime.state.state is RobotState.ESTOP
+        assert runtime.registry.motors.gate_state() is GateState.ESTOP
+
+    def test_low_battery_triggers_estop(self, runtime: RobotRuntime) -> None:
+        runtime.hardware.battery.set_voltage(6_000)  # below critical 6200
+        events = [
+            e
+            for _ in range(25)
+            for e in runtime.tick(0.05)
+        ]
+        assert any(e.startswith("estop-battery-") for e in events)
+        assert runtime.state.state is RobotState.ESTOP
+
+    def test_battery_estop_is_latched(self, runtime: RobotRuntime) -> None:
+        runtime.hardware.battery.set_voltage(6_000)
+        for _ in range(25):
+            runtime.tick(0.05)
+        assert runtime.state.state is RobotState.ESTOP
+        result = runtime.submit(RobotCommand.move(linear_mps=0.1))
+        assert not result.ok
+
+
+class TestGracefulShutdown:
+    def test_shutdown_is_clean_and_persisted(self, runtime: RobotRuntime) -> None:
+        runtime.shutdown(clean=True, reason="test shutdown")
+        assert runtime.state.state is RobotState.SHUTDOWN
+        assert runtime.state_store.value.last_shutdown_clean is True
+        assert not runtime._started
+
+    def test_shutdown_idempotent(self, runtime: RobotRuntime) -> None:
+        runtime.shutdown(clean=True)
+        runtime.shutdown(clean=True)  # must not raise
+        assert runtime.state.state is RobotState.SHUTDOWN
+
+    def test_tick_before_shutdown_does_not_error(self, runtime: RobotRuntime) -> None:
+        runtime.tick(0.05)
+        assert runtime.state.state in (RobotState.READY, RobotState.ESTOP)

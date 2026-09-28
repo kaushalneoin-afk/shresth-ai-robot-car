@@ -1,0 +1,79 @@
+# PieBot hardware wiring & device references — SINGLE SOURCE OF TRUTH.
+# Validated by app.config.models.HardwareConfig.
+#
+# IMPORTANT: many GPIO numbers here are PLACEHOLDER PROPOSALS and are NOT yet
+# verified against hardware. Update this file (and docs/HARDWARE_BASELINE.md)
+# together after every physical wiring change. NEVER scatter pin numbers in
+# source code.
+
+platform: pi4
+
+controller:
+  # Pi <-> ESP32 serial. NOTE /dev/ttyS0 is currently the serial-console UART
+  # on this Pi (cmdline.txt + agetty). Releasing it for the ESP32 is a
+  # system change (raspi-config: disable serial console) scheduled in the
+  # hardware-test phase — requires user consent.
+  uart_port: /dev/ttyS0
+  baudrate: 115200
+  heartbeat_interval_s: 0.5
+  watchdog_timeout_s: 2.0
+
+  # Firmware tunables (consumed by esp32/firmware/robot_car/config/runtime.h).
+  # obstacle_stop_cm: ESP32 last-line stop when any sonar reads at or below this.
+  obstacle_stop_cm: 15
+  pwm_frequency_hz: 1000
+  # Battery ADC calibration (UNVERIFIED until bench-verified; see docs/HARDWARE_BASELINE.md).
+  # battery_adc_fullscale_mv: ESP32 ADC full-scale at the configured attenuation.
+  # battery_divider_x100: external divider ratio * 100 (403 = 4.03x).
+  # Bench divider: 1k ohm upper + 330 ohm lower => ratio (1000+330)/330 = 4.0303.
+  battery_adc_fullscale_mv: 3300
+  battery_divider_x100: 403
+
+  # ESP32-side wiring (reference for firmware esp32/firmware/robot_car).
+  # These pins are on the ESP32-S3 N16R8 (physical module on the bench), NOT the Pi.
+  # Board reality (user-inspected header): ONLY GPIO 0-21 (minus 15) + 43/44 are
+  # exposed; GPIO26/32/33/35 are NOT wired to the header, so they are avoided.
+  # Forbidden for wiring: 19/20 (USB-Serial/JTAG D-/D+, verified: driving GPIO19
+  # kills the USB link), 0/3/45/46 (boot straps), 43/44 (UART0 = Pi link TX/RX),
+  # 15/26/32/33/35 (not exposed), 36/37 (N16R8 octal-PSRAM).
+  # Reserved-but-valid on this board: IN1-IN4/ENA/ENB are L298N (ENA/ENB PWM via
+  # LEDC at pwm_frequency_hz), the 4 sonar trig/echo pairs (ECHO MUST stay behind
+  # a 5V->3.3V divider), estop is an INPUT_PULLUP (active low), ADC1 = GPIO 1-10.
+  l298n:
+    ena: { pin: 12 }    # left channel enable (PWM)
+    in1: { pin: 13 }
+    in2: { pin: 14 }
+    enb: { pin: 8 }     # right channel enable (PWM)
+    in3: { pin: 10 }
+    in4: { pin: 11 }
+  ultrasonic:
+    front_left:    { trigger_pin: 4,  echo_pin: 6,  angle_deg: -45, canonical_label: front_left }
+    front_center:  { trigger_pin: 16, echo_pin: 17, angle_deg: 0,   canonical_label: front_center }
+    front_right:   { trigger_pin: 18, echo_pin: 5,  angle_deg: 45,  canonical_label: front_right }
+    rear:          { trigger_pin: 21, echo_pin: 7,  angle_deg: 180, canonical_label: rear }
+  battery_adc_pin: 9   # ESP32-S3 ADC1_CH8 (ADC1 = GPIO 1-10 -> CH0-CH9)
+  estop_button_pin: 1
+  status_led_pin: 2
+
+camera:
+  # OV5647 (Pi Camera Module Rev 1.3). NOT DETECTED during last inspection
+  # (no unicam node); needs re-check + reseat/flex before use.
+  model: OV5647
+  enabled: false
+  width: 1280
+  height: 720
+  fps: 15
+
+display:
+  interface: hdmi
+  width: 1024
+  height: 600
+  touch_input: ""        # no touch controller observed yet (unverified)
+
+audio:
+  input_device: ""       # USB mic NOT present during last inspection
+  output_device: ""      # USB speaker NOT present; Pi audio = HDMI/3.5mm only
+  asr_backend: mock
+  tts_backend: mock
+
+battery_cells: 2

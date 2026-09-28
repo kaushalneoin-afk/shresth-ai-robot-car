@@ -1,0 +1,200 @@
+"""Pydantic models for runtime configuration.
+
+Contained here:
+- `RobotConfig` lives in configs/robot.default.yaml — behavioural tunables.
+- `HardwareConfig` lives in configs/hardware.yaml — ports and wiring.
+
+All values carry conservative defaults so the system is safe and runnable out
+of the box in `dev` / `simulation` mode.
+"""
+
+from __future__ import annotations
+
+from typing import Literal
+
+from pydantic import BaseModel, Field, field_validator
+
+
+class LoggingConfig(BaseModel):
+    """Logging setup, applied by app.diagnostics.logging_setup."""
+
+    level: str = "INFO"
+    log_dir: str = "logs"
+    console: bool = True
+    json_lines: bool = False
+    max_bytes: int = 5_000_000
+    backup_count: int = 5
+
+    @field_validator("level")
+    @classmethod
+    def _valid_level(cls, value: str) -> str:
+        value = value.upper()
+        if value not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
+            raise ValueError(f"invalid log level: {value}")
+        return value
+
+
+class MotionLimits(BaseModel):
+    """Deterministic controller limits (see app.safety.controller)."""
+
+    max_duty: int = 100
+    max_forward_speed_mps: float = 1.0
+    max_reverse_speed_mps: float = 0.5
+    max_yaw_deg_s: float = 180.0
+    acceleration_duty_per_s: float = 60.0
+    deadzone_duty: int = 3
+
+
+class CalibrationConfig(BaseModel):
+    """Duty<->speed calibration.
+
+    Values are PLACEHOLDER estimates pending bench testing on the real
+    chassis. Update numbers here after measurement; never in source.
+    """
+
+    duty_to_speed_slope_mps: float = 0.01  # approximate m/s per duty %
+    duty_to_speed_offset_mps: float = 0.0
+    track_width_m: float = 0.19
+    wheel_diameter_m: float = 0.065
+
+
+class UltrasonicConfig(BaseModel):
+    """Obstacle detection thresholds. Distances in cm."""
+
+    sample_interval_s: float = 0.1
+    max_range_cm: float = 400.0
+    front_clearance_cm: float = 25.0  # motion into the front is vetoed below this
+    rear_clearance_cm: float = 15.0
+    side_angle_deg: float = 45.0  # front-left / front-right mounting angle
+
+
+class Esp32Config(BaseModel):
+    """Serial link to the ESP32 hardware safety controller."""
+
+    port: str = "/dev/ttyS0"
+    baudrate: int = 115200
+    heartbeat_interval_s: float = 0.5
+    heartbeat_timeout_s: float = 2.0
+    rx_timeout_s: float = 0.5
+    retries: int = 3
+
+
+class BatteryConfig(BaseModel):
+    """2S Li-ion thresholds, millivolts as read by the ESP32 ADC."""
+
+    low_voltage_mv: int = 6_600
+    critical_voltage_mv: int = 6_200
+    full_voltage_mv: int = 8_400
+
+
+class CommandConfig(BaseModel):
+    """Command-switching tunables (see app.core.commands).
+
+    Timeouts are the Pi-side deadlines for a command round trip. If a command
+    outlives its timeout the Pi must E-stop; the ESP32 additionally enforces
+    its own heartbeat watchdog independently.
+    """
+
+    default_timeout_s: float = 10.0
+    move_timeout_s: float = 10.0
+    estop_ack_timeout_s: float = 1.0
+
+
+class HealthConfig(BaseModel):
+    """Health-monitor cadence (see app.diagnostics.health_monitor)."""
+
+    sample_interval_s: float = 1.0
+    battery_interval_s: float = 5.0
+
+
+class RobotConfig(BaseModel):
+    """Top-level runtime configuration (configs/robot.default.yaml)."""
+
+    mode: Literal["dev", "simulation", "hardware-test"] = "dev"
+    platform: str = "pi4"
+    robot_name: str = "piebot"
+    logging: LoggingConfig = Field(default_factory=LoggingConfig)
+    motion: MotionLimits = Field(default_factory=MotionLimits)
+    calibration: CalibrationConfig = Field(default_factory=CalibrationConfig)
+    ultrasonic: UltrasonicConfig = Field(default_factory=UltrasonicConfig)
+    esp32: Esp32Config = Field(default_factory=Esp32Config)
+    battery: BatteryConfig = Field(default_factory=BatteryConfig)
+    commands: CommandConfig = Field(default_factory=CommandConfig)
+    health: HealthConfig = Field(default_factory=HealthConfig)
+
+
+# --------------------------------------------------------------------------- #
+# HardwareConfig (configs/hardware.yaml)
+# --------------------------------------------------------------------------- #
+
+
+class Esp32Pin(BaseModel):
+    """GPIO reference on the ESP32 side. Not wired to the Pi."""
+
+    pin: int
+    note: str = ""
+
+
+class L298NPins(BaseModel):
+    ena: Esp32Pin
+    in1: Esp32Pin
+    in2: Esp32Pin
+    enb: Esp32Pin
+    in3: Esp32Pin
+    in4: Esp32Pin
+
+
+class UltrasonicMount(BaseModel):
+    """One HC-SR04 pair. angle_deg: 0 = forward, 180 = rear."""
+
+    trigger_pin: int
+    echo_pin: int
+    angle_deg: int
+    canonical_label: Literal["front_left", "front_center", "front_right", "rear"]
+
+
+class Esp32ConfigHw(BaseModel):
+    uart_port: str = "/dev/ttyS0"
+    baudrate: int = 115200
+    heartbeat_interval_s: float = 0.5
+    watchdog_timeout_s: float = 2.0
+    obstacle_stop_cm: int = 15
+    pwm_frequency_hz: int = 1000
+    battery_adc_fullscale_mv: int = 3300
+    battery_divider_x100: int = 403
+    l298n: L298NPins
+    ultrasonic: dict[str, UltrasonicMount]
+    battery_adc_pin: int = 9
+    estop_button_pin: int = 1
+    status_led_pin: int = 2
+
+
+class CameraHw(BaseModel):
+    model: str = "OV5647"
+    enabled: bool = False
+    width: int = 1280
+    height: int = 720
+    fps: int = 15
+
+
+class DisplayHw(BaseModel):
+    interface: str = "hdmi"
+    width: int = 1024
+    height: int = 600
+    touch_input: str = ""
+
+
+class AudioHw(BaseModel):
+    input_device: str = ""
+    output_device: str = ""
+    asr_backend: str = "mock"
+    tts_backend: str = "mock"
+
+
+class HardwareConfig(BaseModel):
+    platform: str = "pi4"
+    controller: Esp32ConfigHw
+    camera: CameraHw = Field(default_factory=CameraHw)
+    display: DisplayHw = Field(default_factory=DisplayHw)
+    audio: AudioHw = Field(default_factory=AudioHw)
+    battery_cells: int = 2

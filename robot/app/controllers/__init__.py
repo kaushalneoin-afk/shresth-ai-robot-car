@@ -1,0 +1,55 @@
+"""Application controllers: clean interfaces, simulated implementations,
+and the registry that builds them for the current mode."""
+
+from app.controllers.interfaces import (
+    AIController,
+    AudioController,
+    BatteryMonitor,
+    CameraController,
+    Controller,
+    DisplayController,
+    Esp32Controller,
+    MissionController,
+    MotorController,
+    NavigationController,
+    UltrasonicController,
+)
+from app.controllers.registry import ControllerRegistry, build_controllers
+from app.controllers.simulated import (
+    SimAIController,
+    SimAudioController,
+    SimBatteryMonitor,
+    SimCameraController,
+    SimDisplayController,
+    SimEsp32Controller,
+    SimMissionController,
+    SimMotorController,
+    SimNavigationController,
+    SimUltrasonicController,
+)
+
+__all__ = [
+    "AIController",
+    "AudioController",
+    "BatteryMonitor",
+    "CameraController",
+    "Controller",
+    "ControllerRegistry",
+    "DisplayController",
+    "Esp32Controller",
+    "MissionController",
+    "MotorController",
+    "NavigationController",
+    "SimAIController",
+    "SimAudioController",
+    "SimBatteryMonitor",
+    "SimCameraController",
+    "SimDisplayController",
+    "SimEsp32Controller",
+    "SimMissionController",
+    "SimMotorController",
+    "SimNavigationController",
+    "SimUltrasonicController",
+    "UltrasonicController",
+    "build_controllers",
+]

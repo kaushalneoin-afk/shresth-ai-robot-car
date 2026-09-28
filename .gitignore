@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Logs and runtime state (keep .gitkeep)
+logs/*.log
+state/
+*.log
+
+# Local dev environment overrides
+scripts/.pi_creds
+.env
+
+# ESP32 firmware build artifacts (host-side C++ test builds)
+robot/esp32/firmware/build/
+robot/esp32/firmware/**/*.exe
+
+# OS cruft
+Thumbs.db
+.DS_Store
