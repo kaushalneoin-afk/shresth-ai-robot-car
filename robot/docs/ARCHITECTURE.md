@@ -58,12 +58,12 @@ Motor intent may only ever flow this way **Pi-side → ESP32 → L298N**:
 | `app/config/environment` | `EnvironmentConfig`, `.env` loader, env-var validation |
 | `app/core` | modes, event bus, lifecycle, state machine, command validation, watchdogs, persistent robot state |
 | `app/diagnostics` | logging setup, health snapshot, battery thresholds, startup checklist |
-| `app/controllers` | ten controller interfaces + simulated impls + `ControllerRegistry` |
+| `app/controllers` | ten controller interfaces (+ `VisionController`) + simulated impls + `ControllerRegistry` |
 | `app/hardware` | interfaces (`base`), factory, simulation mocks, real guards |
 | `app/communication` | framing protocol + CRC, links (loopback/serial/simulated-ESP32), client |
 | `app/safety` | motion controller, safety gate, models, `MotorService` |
 | `app/navigation` | obstacle-avoidance decision, motion primitives |
-| `app/perception` | camera + ultrasonic wrappers (hardware-test only) |
+| `app/perception` | ultrasonic wrapper + production vision subsystem (`vision/`: camera backend, detect/track/count/scene, monitor, pipeline) |
 | `app/missions` | planner, JSON mission memory |
 | `app/ai` | deterministic intent parser, Ollama text client |
 | `app/dashboard` | FastAPI view (parses intents, never executes) |

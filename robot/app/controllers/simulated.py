@@ -15,7 +15,7 @@ from collections.abc import Callable
 from app.ai.intent import UserIntent
 from app.ai.ollama_client import OllamaClient
 from app.communication.link import Esp32LinkClient
-from app.config.models import RobotConfig
+from app.config.models import RobotConfig, VisionConfig
 from app.controllers.interfaces import (
     AIController,
     AudioController,
@@ -27,6 +27,7 @@ from app.controllers.interfaces import (
     MotorController,
     NavigationController,
     UltrasonicController,
+    VisionController,
 )
 from app.diagnostics.battery import BatteryHealth, BatterySample
 from app.diagnostics.health_monitor import HealthReport
@@ -35,6 +36,7 @@ from app.hardware.base import Camera, UltrasonicArray, UltrasonicScan
 from app.missions.memory import MissionMemory, MissionRecord
 from app.missions.planner import MissionPlan, MissionPlanner
 from app.navigation.obstacles import choose_avoid_action
+from app.perception.vision.pipeline import VisionPipeline, build_pipeline
 from app.safety.models import GateDecision, GateState, LinearAngular, SafetyContext
 from app.safety.service import MotorService
 
@@ -211,6 +213,63 @@ class SimCameraController(CameraController):
         self.backend.close()
 
 
+class SimVisionController(VisionController):
+    """Structured perception over the vision pipeline (dev/simulation mode).
+
+    Uses the simulated camera backend + simulated detector by construction.
+    `perceive()` drives the pipeline for a single frame and returns the
+    documented perception contract dict.
+    """
+
+    name = "sim-vision"
+    simulated = True
+
+    def __init__(
+        self,
+        pipeline: VisionPipeline | None = None,
+        config: RobotConfig | None = None,
+    ) -> None:
+        self._config = config
+        self.pipeline = pipeline or build_pipeline(
+            config.vision if config else VisionConfig()
+        )
+        self._last: dict | None = None
+        self._started = False
+
+    def start(self) -> None:
+        self._started = True
+
+    def stop(self) -> None:
+        self.pipeline.close()
+        self._started = False
+
+    def perceive(self) -> dict:
+        if not self._started:
+            self.start()
+        frame = self.pipeline._grab()
+        report = self.pipeline.process(frame)
+        self._last = report.to_dict()
+        return self._last
+
+    def report(self) -> dict:
+        return self._last or self.perceive()
+
+    def health(self) -> dict:
+        health = self.pipeline.health()
+        return {
+            "ok": health.ok,
+            "fps": health.fps,
+            "frames_captured": health.frames_captured,
+            "frames_failed": health.frames_failed,
+            "simulated": health.simulated,
+        }
+
+    def set_simulation(self, enabled: bool) -> None:
+        # Simulation is always on for this controller; flag is a no-op that
+        # keeps the interface explicit about what the data is.
+        logger.info("SimVisionController is always simulated (enabled=%s)", enabled)
+
+
 # --------------------------------------------------------------------------- #
 # Audio / display
 # --------------------------------------------------------------------------- #
@@ -380,4 +439,5 @@ __all__ = [
     "SimMotorController",
     "SimNavigationController",
     "SimUltrasonicController",
+    "SimVisionController",
 ]

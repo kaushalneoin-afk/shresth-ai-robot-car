@@ -1,0 +1,55 @@
+"""Image preprocessing for the vision pipeline (pure numpy, Pi-friendly)."""
+
+from __future__ import annotations
+
+
+def resize(frame, width: int, height: int):
+    """Resize an HxWx3 uint8 frame to (height, width) via nearest sampling.
+
+    No OpenCV dependency on the Pi path; keeps the preprocessor testable on
+    the dev host. Returns a copy; frames are never mutated in place.
+    """
+    import numpy as np
+
+    if frame is None or frame.size == 0:
+        return frame
+    src_h, src_w = frame.shape[0], frame.shape[1]
+    if src_w == width and src_h == height:
+        return np.ascontiguousarray(frame)
+    rows = (np.linspace(0, src_h - 1, height).astype(np.int64)).clip(0, src_h - 1)
+    cols = (np.linspace(0, src_w - 1, width).astype(np.int64)).clip(0, src_w - 1)
+    return np.ascontiguousarray(frame[rows[:, None], cols])
+
+
+def to_gray(frame):
+    """Luma approximation: (R*0.299 + G*0.587 + B*0.114), uint8 HxW."""
+    import numpy as np
+
+    if frame is None or frame.size == 0:
+        return frame
+    if frame.ndim == 3 and frame.shape[2] >= 3:
+        b = frame[..., 0].astype(np.int16)
+        g = frame[..., 1].astype(np.int16)
+        r = frame[..., 2].astype(np.int16)
+        gray = (0.114 * b + 0.587 * g + 0.299 * r).clip(0, 255).astype(np.uint8)
+        return gray
+    return frame
+
+
+def normalize_uint8(frame, out_range: tuple[int, int] = (0, 255)) -> object:
+    """Rescale to [0,255] uint8 (for float/16bit inputs or contrast stretch)."""
+    import numpy as np
+
+    if frame is None or frame.size == 0:
+        return frame
+    low, high = out_range
+    arr = frame.astype(np.float32)
+    mn, mx = float(arr.min()), float(arr.max())
+    if mx - mn < 1e-6:
+        arr = np.full_like(arr, low)
+    else:
+        arr = (arr - mn) * (high - low) / (mx - mn) + low
+    return arr.clip(low, high).astype(np.uint8)
+
+
+__all__ = ["normalize_uint8", "resize", "to_gray"]

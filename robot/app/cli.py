@@ -1,4 +1,4 @@
-"""PieBot command line interface.
+﻿"""PieBot command line interface.
 
 Every subcommand is inherently safe to run on the dev host EXCEPT those
 gated behind `--mode hardware-test`, which the factory refuses on non-Linux.
@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import sys
 from collections.abc import Sequence
+from pathlib import Path
 
 from app.version import __version__
 
@@ -26,6 +27,16 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("demo", help="safe simulated drive demo (motors stay simulated)")
     sub.add_parser("ollama-smoke", help="probe a local Ollama instance")
     sub.add_parser("hardware-test", help="hardware-test placeholder (requires the Pi + ESP32)")
+
+    camera = sub.add_parser("camera", help="camera and vision diagnostics")
+    camera.add_argument("action", choices=["test", "snapshot", "stream", "vision"],
+                        help="camera test / snapshot / stream / vision diagnostics")
+    camera.add_argument("--frames", type=int, default=10, help="frames for stream/vision")
+    camera.add_argument("--out", default="camera_snapshot.png", help="snapshot output path")
+    camera.add_argument("--exposure-us", type=int, default=0,
+                        help="fixed exposure in microseconds (0 = auto)")
+    camera.add_argument("--json", action="store_true", help="vision: emit final report as JSON")
+    camera.add_argument("--model", default=None, help="vision: detection model (simulated|motion)")
     return parser
 
 
@@ -143,6 +154,107 @@ def cmd_hardware_test(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_camera(args: argparse.Namespace) -> int:
+    """Camera test / snapshot / stream / vision diagnostics (safe, read-only).
+
+    Vision never touches motors. When no camera is detected every value is a
+    SIMULATED frame, clearly labelled.
+    """
+    from app.config.loader import load_robot_config
+    from app.perception.vision.camera import build_camera_backend, camera_detected
+    from app.perception.vision.pipeline import build_pipeline
+
+    config = load_robot_config()
+    exposure = args.exposure_us or config.vision.exposure_us
+
+    if args.action == "test":
+        print(f"mode               : {config.mode}")
+        print(f"camera.enabled     : {config.vision.enabled}")
+        print(f"camera_detected    : {camera_detected()}")
+        backend = build_camera_backend(config.vision)
+        print(f"configured         : {config.vision.width}x{config.vision.height} "
+              f"@{config.vision.fps}fps exposure={exposure}us")
+        if backend.simulated:
+            print("note               : SIMULATED vision frame (no camera detected)")
+        ok = 0
+        for idx in range(1, args.frames + 1):
+            frame = backend.grab()
+            if frame is None:
+                print(f"[{idx}] grab: FAILED")
+                continue
+            ok += 1
+            print(f"[{idx}] grab: ok {frame.width}x{frame.height} "
+                  f"simulated={frame.simulated}")
+        health_ok, cap, fail = backend.health()
+        print(f"health             : ok={health_ok} captured={cap} failed={fail}")
+        print(f"capture_result     : {'OK' if ok == args.frames else 'PARTIAL/FAILED'} "
+              f"({ok}/{args.frames})")
+        backend.close()
+        return 0 if ok == args.frames else 1
+
+    if args.action == "snapshot":
+        from app.perception.vision.camera import write_png
+
+        backend = build_camera_backend(config.vision)
+        frame = backend.grab()
+        if frame is None:
+            print("ERROR: could not grab a frame")
+            backend.close()
+            return 1
+        out = Path(args.out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        write_png(out, frame.array)
+        print(f"saved: {out.absolute()} ({frame.width}x{frame.height})")
+        print("simulated: " + ("true (SIMULATED frame - no camera detected)"
+                               if frame.simulated else "false (real capture)"))
+        backend.close()
+        return 0
+
+    if args.action == "stream":
+        backend = build_camera_backend(config.vision)
+        print(f"camera stream: {config.vision.width}x{config.vision.height} "
+              f"@ {config.vision.fps}fps exposure={exposure}us simulated={backend.simulated}")
+        failed = 0
+        for idx in range(1, args.frames + 1):
+            frame = backend.grab()
+            if frame is None:
+                failed += 1
+                print(f"[{idx}] FAILED (no frame)")
+                continue
+            print(f"[{idx}] ok {frame.width}x{frame.height} sim={frame.simulated}")
+        backend.close()
+        print(f"done: grab_failed={failed}/{args.frames}")
+        return 0 if failed == 0 else 1
+
+    if args.action == "vision":
+        import json
+
+        if args.model:
+            config.vision.detection_model = args.model
+        pipeline = build_pipeline(config.vision)
+        pipeline.open()
+        reports = []
+        for idx in range(args.frames):
+            frame = pipeline._grab()
+            report = pipeline.process(frame)
+            reports.append(report)
+            print(f"[{idx+1:03d}] fps={report.health.fps if report.health else 0:5.1f} "
+                  f"objects={len(report.objects)} obstacles={len(report.obstacles)} "
+                  f"people={len(report.people)} tracked={len(report.tracked_objects)} "
+                  f"conf={report.confidence:.2f} sim={report.simulated}")
+        best = max(reports, key=lambda r: r.confidence)
+        header = json.dumps(best.to_dict(), indent=2)
+        print("perception_dump:")
+        print(header)
+        if best.simulated:
+            print("NOTE: all outputs above are SIMULATED - no camera detected.")
+        pipeline.close()
+        return 0
+
+    print(f"unknown camera action: {args.action}")
+    return 2
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -152,6 +264,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "demo": cmd_demo,
         "ollama-smoke": cmd_ollama_smoke,
         "hardware-test": cmd_hardware_test,
+        "camera": cmd_camera,
     }
     return handlers[args.command](args)
 

@@ -60,9 +60,10 @@ camera:
   # (no unicam node); needs re-check + reseat/flex before use.
   model: OV5647
   enabled: false
-  width: 1280
-  height: 720
+  width: 640
+  height: 480
   fps: 15
+  exposure_us: 0        # 0 = auto exposure; >0 = fixed exposure (manual)
 
 display:
   interface: hdmi

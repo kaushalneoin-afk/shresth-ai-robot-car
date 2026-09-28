@@ -269,6 +269,30 @@ no persistent timeout/no-echo problem. Diagnostics:
 - GPIO9 battery ADC was disconnected for the whole validation, so battery
   `BATTERY_LOW`/`BATTERY_CRITICAL` flags were set during runs (expected).
 
+## Camera / vision subsystem — **CAMERA VERIFIED (detection + capture + pipeline)**
+
+The camera module is physically connected. Detection, live capture, and the
+production vision pipeline (`motion` model) are all verified on real frames.
+Exposure calibration and classification accuracy are not.
+
+| Fact | Value | Source |
+| --- | --- | --- |
+| Camera model | OV5647 (Pi Camera Module Rev 1.3) | `camera_properties["Model"]="ov5647"` |
+| Device tree | `ov5647@36` nodes under `/soc/i2c0mux/i2c@1/` | dmesg boot log, picamera2 `global_camera_info` |
+| libcamera pipeline | `rpi/vc4`; tuning `ov5647.json`; `PixelArraySize 2592x1944` | picamera2 logs |
+| Live capture | **OK** — 640x480 BGRX uint8, mean ~82-86 | `scripts/camera_test.py` on Pi |
+| Full pipeline | **OK** — 8/8 frames, ~15.0 fps, cpu ~12%, `simulated=False`, motion report + tracking emitted | `scripts/vision_diagnostics.py --model motion` on Pi |
+| `vcgencmd get_camera` | still reports `supported=0 detected=0` | legacy firmware query (irrelevant vs libcamera) |
+
+Known real-hardware behavior found in this session: `build_camera_backend()` is
+called in `__init__` and again by `Pipeline.run()` -> `open()`. `open()` is now
+idempotent so only ONE `Picamera2` instance is created (a second instance while
+the first is running raises `Camera in Running state trying acquire()`).
+
+Status: **HARDWARE VERIFIED (detection, 640x480 capture, motion pipeline @15fps).**
+STILL `UNVERIFIED`: exposure tuning, higher resolutions, detection/report
+accuracy with known objects/people, long-run stability.
+
 ## Known conflict
 
 `/dev/ttyS0` is owned by the Pi's serial console (agetty). Wiring the ESP32 to

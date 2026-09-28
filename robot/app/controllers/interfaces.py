@@ -111,6 +111,33 @@ class CameraController(Controller):
         raise NotImplementedError
 
 
+class VisionController(Controller):
+    """Production vision: structured perception reports, never motor intent.
+
+    The pipeline behind this controller is capture/detect/track/count/scene.
+    Everything it produces carries an explicit simulated flag. It is
+    deliberately separate from MotorController — perception never moves motors.
+    """
+
+    @abstractmethod
+    def perceive(self) -> dict:
+        """One PerceptionReport as its documented dict contract."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def report(self) -> dict:
+        """Current structured perception report (same contract as perceive)."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def health(self) -> dict:
+        raise NotImplementedError
+
+    @abstractmethod
+    def set_simulation(self, enabled: bool) -> None:
+        raise NotImplementedError
+
+
 class AudioController(Controller):
     """TTS/ASR boundaries. Language only — never motion."""
 
@@ -222,4 +249,5 @@ __all__ = [
     "MotorController",
     "NavigationController",
     "UltrasonicController",
+    "VisionController",
 ]

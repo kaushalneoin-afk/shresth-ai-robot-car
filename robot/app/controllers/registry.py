@@ -26,6 +26,7 @@ from app.controllers.interfaces import (
     MotorController,
     NavigationController,
     UltrasonicController,
+    VisionController,
 )
 from app.controllers.simulated import (
     SimAIController,
@@ -38,6 +39,7 @@ from app.controllers.simulated import (
     SimMotorController,
     SimNavigationController,
     SimUltrasonicController,
+    SimVisionController,
 )
 from app.core.event_bus import EventBus
 from app.core.modes import RobotMode
@@ -65,6 +67,7 @@ class ControllerRegistry:
     navigation: NavigationController
     mission: MissionController
     ai: AIController
+    vision: VisionController | None = None
     bus: EventBus = field(default_factory=EventBus)
     simulated: bool = True
 
@@ -83,6 +86,8 @@ class ControllerRegistry:
             self.mission,
             self.ai,
         ]
+        if self.vision is not None:
+            self._controllers.append(self.vision)
 
     def start(self) -> ControllerRegistry:
         for controller in self._controllers:
@@ -192,6 +197,7 @@ def build_controllers(
     audio = SimAudioController()
     display = SimDisplayController()
     navigation = SimNavigationController(config, motor, ultrasonic)
+    vision = SimVisionController(config=config)
 
     from app.ai.intent import DEFAULT_INTENT_PROCESSOR
     from app.ai.ollama_client import OllamaClient
@@ -214,6 +220,7 @@ def build_controllers(
         navigation=navigation,
         mission=mission,
         ai=ai,
+        vision=vision,
         bus=effective_bus,
         simulated=True,
     )

@@ -107,6 +107,25 @@ class HealthConfig(BaseModel):
     battery_interval_s: float = 5.0
 
 
+class VisionConfig(BaseModel):
+    """Production vision tunables (app.perception.vision).
+
+    The subsystem is `simulated` by construction on hosts without a detected
+    camera; the `enabled` flag only turns the perception loop on, it never
+    fabricates hardware truth.
+    """
+
+    enabled: bool = False
+    width: int = 640
+    height: int = 480
+    fps: int = 15
+    exposure_us: int = 0  # 0 = auto; >0 = fixed (matches camera hardware)
+    detection_model: str = "simulated"  # simulated | motion
+    confidence_threshold: float = 0.4
+    scene_interval_s: float = 1.0
+    reconnect_attempts: int = 3
+
+
 class RobotConfig(BaseModel):
     """Top-level runtime configuration (configs/robot.default.yaml)."""
 
@@ -121,6 +140,7 @@ class RobotConfig(BaseModel):
     battery: BatteryConfig = Field(default_factory=BatteryConfig)
     commands: CommandConfig = Field(default_factory=CommandConfig)
     health: HealthConfig = Field(default_factory=HealthConfig)
+    vision: VisionConfig = Field(default_factory=VisionConfig)
 
 
 # --------------------------------------------------------------------------- #
@@ -175,6 +195,7 @@ class CameraHw(BaseModel):
     width: int = 1280
     height: int = 720
     fps: int = 15
+    exposure_us: int = 0  # 0 = auto exposure; >0 = fixed exposure (manual)
 
 
 class DisplayHw(BaseModel):

@@ -58,3 +58,17 @@ battery:
   low_voltage_mv: 6600
   critical_voltage_mv: 6200
   full_voltage_mv: 8400
+
+# Production vision (phase 4). Enables the perception loop; real capture
+# activates only when `camera_detected()` finds hardware, otherwise the
+# pipeline falls back to labelled SIMULATED frames.
+vision:
+  enabled: true
+  width: 640
+  height: 480
+  fps: 15
+  exposure_us: 0            # 0 = auto; >0 = fixed exposure (hardware)
+  detection_model: simulated  # simulated | motion
+  confidence_threshold: 0.4
+  scene_interval_s: 1.0
+  reconnect_attempts: 3

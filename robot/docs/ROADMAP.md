@@ -100,6 +100,31 @@ Status legend: `DONE` (verified by a run in session), `STUB` (imports, untested)
 - Camera driver (libcamera/picamera2) + frame pipeline + object queries.
 - Ultrasonic ingest into `app/perception` on real data.
 
+### Phase 2 completed items (production computer vision — SIMULATED/UNVERIFIED)
+
+- [x] **DONE** Vision pipeline `app/perception/vision/`: camera abstraction
+      (`CameraBackend` + simulated numpy generator + `PiCameraBackend` gated on
+      hardware detection), preprocess, detection registry (`simulated` /
+      `motion` no-model), IoU tracker with stable ids, per-class counter,
+      scene analysis, FPS/CPU/RAM monitor, reconnect + health.
+- [x] **DONE** Structured perception contract
+      (`objects/obstacles/people/tracked_objects/scene_description/confidence`)
+      via `PerceptionReport.to_dict()`; every record carries `simulated`.
+- [x] **DONE** `VisionController` + `SimVisionController` wired into
+      `ControllerRegistry`; vision NEVER emits motor intent.
+- [x] **DONE** CLI `piebot camera {test,snapshot,stream,vision}` + scripts
+      `scripts/camera_test.py`, `camera_snapshot.py` (pure-stdlib PNG writer),
+      `camera_stream.py`, `vision_diagnostics.py` — all verified in-session on
+      the dev host with SIMULATED frames.
+- [x] **DONE** Config: `vision:` section in `robot.default.yaml`,
+      `camera.exposure_us` in `hardware.yaml`, `VisionConfig` model.
+- [x] **DONE** **241 pytest cases pass**; `ruff check .` clean (run in-session).
+- [~] **UNVERIFIED** Real picamera2 capture path (`PiCameraBackend`): camera
+      hardware ABSENT on the Pi (no unicam node, picamera2 "No camera number 0
+      found"). Requires the camera to be connected before capture can be verified.
+- [ ] **NEXT** Connect camera -> re-run `scripts/camera_test.py`, snapshot,
+      stream, calibrate exposure, verify real detection flow on the Pi.
+
 ## Phase 3 — Autonomy
 
 - Mission execution engine (planner outputs become real navigation commands
