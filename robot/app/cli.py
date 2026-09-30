@@ -45,6 +45,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="fixed exposure in microseconds (0 = auto)")
     camera.add_argument("--json", action="store_true", help="vision: emit final report as JSON")
     camera.add_argument("--model", default=None, help="vision: detection model (simulated|motion)")
+    camera.add_argument("--role", choices=["human", "ground"], default=None,
+                        help="camera role to test/snapshot/stream (default: legacy single camera)")
     return parser
 
 
@@ -234,6 +236,18 @@ def cmd_hardware_test(args: argparse.Namespace) -> int:
     return 0
 
 
+def _open_role_camera(args, config):
+    """Return (channel, status) for `--role`, else (None, None) for legacy."""
+    if args.role is None:
+        return None, None
+    from app.perception.vision.multicam import build_multicam_pipeline
+
+    pipe = build_multicam_pipeline(config.vision, mode=config.mode)
+    pipe.open()
+    channel = pipe.channel(args.role)
+    return channel, pipe
+
+
 def cmd_camera(args: argparse.Namespace) -> int:
     """Camera test / snapshot / stream / vision diagnostics (safe, read-only).
 
@@ -247,34 +261,66 @@ def cmd_camera(args: argparse.Namespace) -> int:
     config = load_robot_config()
     exposure = args.exposure_us or config.vision.exposure_us
 
+    channel, pipe = _open_role_camera(args, config)
+
     if args.action == "test":
         print(f"mode               : {config.mode}")
         print(f"camera.enabled     : {config.vision.enabled}")
         print(f"camera_detected    : {camera_detected()}")
-        backend = build_camera_backend(config.vision)
-        print(f"configured         : {config.vision.width}x{config.vision.height} "
-              f"@{config.vision.fps}fps exposure={exposure}us")
-        if backend.simulated:
-            print("note               : SIMULATED vision frame (no camera detected)")
+        if channel is not None:
+            status = channel.status()
+            print(f"role               : {args.role}")
+            print(f"role_state         : {status['state']}")
+            print(f"role_simulated     : {status['simulated']}")
+            print(f"role_identity      : {status['camera'] or 'none'}")
+            backend = None
+        else:
+            backend = build_camera_backend(config.vision)
+            print(f"configured         : {config.vision.width}x{config.vision.height} "
+                  f"@{config.vision.fps}fps exposure={exposure}us")
+            if backend.simulated:
+                print("note               : SIMULATED vision frame (no camera detected)")
         ok = 0
         for idx in range(1, args.frames + 1):
-            frame = backend.grab()
+            frame = channel.grab() if channel is not None else backend.grab()
             if frame is None:
                 print(f"[{idx}] grab: FAILED")
                 continue
             ok += 1
             print(f"[{idx}] grab: ok {frame.width}x{frame.height} "
                   f"simulated={frame.simulated}")
-        health_ok, cap, fail = backend.health()
-        print(f"health             : ok={health_ok} captured={cap} failed={fail}")
+        if channel is not None:
+            status = channel.status()
+            print(f"health             : state={status['state']} ok={status['ok']} "
+                  f"captured={status['frames_ok']} failed={status['frames_failed']} "
+                  f"fps={status['fps']}")
+            pipe.close()
+        else:
+            health_ok, cap, fail = backend.health()
+            print(f"health             : ok={health_ok} captured={cap} failed={fail}")
+            backend.close()
         print(f"capture_result     : {'OK' if ok == args.frames else 'PARTIAL/FAILED'} "
               f"({ok}/{args.frames})")
-        backend.close()
         return 0 if ok == args.frames else 1
 
     if args.action == "snapshot":
         from app.perception.vision.camera import write_png
 
+        if channel is not None:
+            status = channel.status()
+            frame = channel.grab()
+            out = Path(args.out)
+            if frame is not None:
+                out.parent.mkdir(parents=True, exist_ok=True)
+                write_png(out, frame.array)
+                print(f"saved: {out.absolute()} ({frame.width}x{frame.height})")
+                print("simulated: "
+                      + ("true (SIMULATED frame - no camera detected)"
+                         if frame.simulated else "false (real capture)"))
+            print(f"role       : {args.role}")
+            print(f"role_state : {status['state']}")
+            pipe.close()
+            return 0 if frame is not None else 1
         backend = build_camera_backend(config.vision)
         frame = backend.grab()
         if frame is None:
@@ -291,6 +337,21 @@ def cmd_camera(args: argparse.Namespace) -> int:
         return 0
 
     if args.action == "stream":
+        if channel is not None:
+            status = channel.status()
+            print(f"role stream: {args.role} state={status['state']} "
+                  f"simulated={status['simulated']}")
+            failed = 0
+            for idx in range(1, args.frames + 1):
+                frame = channel.grab()
+                if frame is None:
+                    failed += 1
+                    print(f"[{idx}] FAILED (role {args.role} unavailable/failed)")
+                    continue
+                print(f"[{idx}] ok {frame.width}x{frame.height} sim={frame.simulated}")
+            pipe.close()
+            print(f"done: grab_failed={failed}/{args.frames}")
+            return 0 if failed == 0 else 1
         backend = build_camera_backend(config.vision)
         print(f"camera stream: {config.vision.width}x{config.vision.height} "
               f"@ {config.vision.fps}fps exposure={exposure}us simulated={backend.simulated}")

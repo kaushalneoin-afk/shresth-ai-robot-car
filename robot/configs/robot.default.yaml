@@ -62,6 +62,14 @@ battery:
 # Production vision (phase 4). Enables the perception loop; real capture
 # activates only when `camera_detected()` finds hardware, otherwise the
 # pipeline falls back to labelled SIMULATED frames.
+#
+# The flat legacy fields remain the single-camera default (OV5647, libcamera
+# camera 0). When a role below has `enabled: true` it selects its own device
+# by STABLE libcamera identity, in priority order:
+#   camera_id (libcamera Id substring) -> name (Model substring) -> camera_num.
+# Selection NEVER depends on /dev/video* numbering. If an identity cannot be
+# satisfied the role reports UNAVAILABLE and never substitutes the other
+# camera (AGENTS.md truthfulness / fail-safe).
 vision:
   enabled: true
   width: 640
@@ -72,6 +80,26 @@ vision:
   confidence_threshold: 0.4
   scene_interval_s: 1.0
   reconnect_attempts: 3
+  human_camera:
+    enabled: true
+    camera_id: "1908:2310"        # GEMBIRD "USB2.0 PC CAMERA" libcamera Id
+    name: "USB2.0 PC CAMERA"      # libcamera Model (identity fallback)
+    width: 640
+    height: 480
+    fps: 15
+    exposure_us: 0
+    stale_frame_ms: 1000
+    reconnect_attempts: 3
+  ground_camera:
+    enabled: true
+    camera_id: "ov5647@36"        # OV5647 CSI libcamera Id
+    name: "ov5647"                # libcamera Model (identity fallback)
+    width: 640
+    height: 480
+    fps: 15
+    exposure_us: 0
+    stale_frame_ms: 1000
+    reconnect_attempts: 3
 
 # Autonomous navigation (phase 5). `enabled` turns the waypoint state machine
 # on; it NEVER bypasses the safety gate (velocity intent still passes through

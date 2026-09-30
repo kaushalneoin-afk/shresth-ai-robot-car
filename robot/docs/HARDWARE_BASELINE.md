@@ -293,6 +293,44 @@ Status: **HARDWARE VERIFIED (detection, 640x480 capture, motion pipeline @15fps)
 STILL `UNVERIFIED`: exposure tuning, higher resolutions, detection/report
 accuracy with known objects/people, long-run stability.
 
+## Multi-camera roles (Phase 4/5) — HARDWARE VERIFIED (session 2026-09-30)
+
+Two role cameras exist. Selection is by STABLE libcamera identity
+(`global_camera_info()`), never `/dev/video*` ordering.
+
+| Role | Model | libcamera Num | libcamera Id | config identity |
+| --- | --- | --- | --- | --- |
+| `human` (upper) | `USB2.0 PC CAMERA: USB2.0 PC CAM` | 1 | `/base/scb/pcie@7d500000/pci@0,0/usb@0,0-1.4:1.0-1908:2310` | `vision.human_camera.camera_id: 1908:2310` |
+| `ground` (near-floor) | `ov5647` (CSI) | 0 | `/base/soc/i2c0mux/i2c@1/ov5647@36` | `vision.ground_camera.camera_id: ov5647@36` |
+
+Verified this session in `ROBOT_MODE=hardware-test`:
+
+| Fact | Value |
+| --- | --- |
+| `human` solo | 640x480 RGB, **8/8 frames, simulated=False**, ~9.7 fps, real snapshot saved |
+| `ground` solo | 640x480 RGB, **8/8 frames, simulated=False**, ~17.2 fps, real snapshot saved |
+| Both simultaneously | **UNRELIABLE** — sometimes both stream (~11.7 fps human + ~30.1 fps ground, 4/4 each, real); sometimes the UVC camera **wedges indefinitely** (observed >50 s block) on its first capture |
+| UVC control gap | `FrameDurationLimits` **not advertised** by the USB camera; configure now falls back to a control-free stream (verified) |
+| Snapshot content | `cli_human.png` rich image (mean 132.6, std 40.1, 234 unique gray levels); `ground.png` dark but structured floor view (56 unique levels) |
+| Contention artifact | during a both-roles run the USB frame could be near-black (mean 0.0) |
+
+Root cause of the wedge is not fully confirmed (candidate: libcamera UVC starvation
+while the OV5647 ISP/Unicam stream is active) — `UNVERIFIED` at driver level. The
+architecture is safe regardless: every `PiCameraBackend.grab()` and
+`reconnect()` is **time-bounded** (8 s default, 1 s in retries), so a wedged
+camera reports per-role `failed` within the bound and NEVER hangs the perception
+loop; it is never substituted by the other camera.
+
+Recommended Phase 5 strategy: stream the OV5647 `ground` role by default and
+stream `human` only when the ground camera is briefly stopped (or verify/use it
+solo via `camera_roles.py --role human`).
+
+Legacy note: `camera_detected()` is a camera-0 probe and can report `False`
+under the same intermittent contention even when the `ground` role is streaming
+real frames — the role-aware status is the authoritative health source. The
+legacy single-camera path (`build_camera_backend`) is unchanged and still opens
+the real default OV5647 in dev mode on the Pi (pre-existing behavior).
+
 ## Autonomous navigation (Phase 3/5) — **SIMULATION-VERIFIED ONLY, NOT HARDWARE**
 
 The deterministic navigation subsystem (`app/navigation/`: map fusion, safe

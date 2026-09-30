@@ -107,12 +107,61 @@ class HealthConfig(BaseModel):
     battery_interval_s: float = 5.0
 
 
+class CameraRoleConfig(BaseModel):
+    """One camera role (human / ground) for the multi-camera subsystem.
+
+    The role's device is selected by STABLE libcamera identity, in priority
+    order: `camera_id` (substring of the libcamera Id), `name` (substring of
+    the libcamera Model), then explicit `camera_num`. Selection NEVER depends
+    on /dev/video* numbering. When an identity cannot be satisfied the role
+    reports "unavailable" — it never silently substitutes the other camera.
+    These fields are per-role; the flat legacy fields on `VisionConfig`
+    remain the single-camera default (OV5647).
+    """
+
+    enabled: bool = False
+    camera_id: str = ""   # libcamera Id substring, e.g. "ov5647@36" or "1908:2310"
+    name: str = ""        # libcamera Model substring, e.g. "ov5647" / "USB2.0 PC CAMERA"
+    camera_num: int | None = None  # explicit libcamera index (last resort)
+    width: int = 640
+    height: int = 480
+    fps: int = 15
+    exposure_us: int = 0  # 0 = auto; >0 = fixed (matches camera hardware)
+    stale_frame_ms: int = 1000  # frames older than this are reported stale
+    reconnect_attempts: int = 3
+
+    @field_validator("width", "height", "fps", "stale_frame_ms")
+    @classmethod
+    def _positive(cls, value: int) -> int:
+        if value <= 0:
+            raise ValueError(f"must be positive, got {value}")
+        return value
+
+    @field_validator("camera_num")
+    @classmethod
+    def _non_negative(cls, value: int | None) -> int | None:
+        if value is not None and value < 0:
+            raise ValueError(f"camera_num must be >= 0, got {value}")
+        return value
+
+    @field_validator("exposure_us", "reconnect_attempts")
+    @classmethod
+    def _non_negative_value(cls, value: int) -> int:
+        if value < 0:
+            raise ValueError(f"must be >= 0, got {value}")
+        return value
+
+
 class VisionConfig(BaseModel):
     """Production vision tunables (app.perception.vision).
 
     The subsystem is `simulated` by construction on hosts without a detected
     camera; the `enabled` flag only turns the perception loop on, it never
     fabricates hardware truth.
+
+    The flat legacy fields remain the single-camera default (OV5647). When
+    `human_camera` / `ground_camera` are enabled, each role selects its own
+    device by stable libcamera identity (see `CameraRoleConfig`).
     """
 
     enabled: bool = False
@@ -124,6 +173,8 @@ class VisionConfig(BaseModel):
     confidence_threshold: float = 0.4
     scene_interval_s: float = 1.0
     reconnect_attempts: int = 3
+    human_camera: CameraRoleConfig = Field(default_factory=CameraRoleConfig)
+    ground_camera: CameraRoleConfig = Field(default_factory=CameraRoleConfig)
 
 
 class NavigationConfig(BaseModel):

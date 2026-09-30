@@ -127,7 +127,7 @@ class TestCamera:
         opens = []
 
         class _FakePicam2:
-            def __init__(self):
+            def __init__(self, camera_num=0):
                 opens.append(1)
 
             def close(self):
