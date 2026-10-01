@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from app.config.environment import EnvironmentConfig
+from app.config.loader import load_robot_config
 from app.core.commands import RobotCommand
 from app.core.modes import RobotMode
 from app.core.state import RobotState
@@ -105,6 +106,18 @@ class TestCommandDispatch:
         assert seen[-1]["ok"] is True
 
 
+def _protecting_runtime(tmp_path, monkeypatch) -> RobotRuntime:
+    """A runtime whose battery motion protection is EXPLICITLY on (the model
+    default) regardless of robot.default.yaml's advisory override."""
+    base = load_robot_config()
+    base.battery.protect_motion = True
+    monkeypatch.setattr("app.main.load_robot_config", lambda _path: base)
+    env = EnvironmentConfig(state_dir=tmp_path / "state")
+    runtime = RobotRuntime(env=env)
+    runtime.start()
+    return runtime
+
+
 class TestWatchdogIntegration:
     def test_command_timeout_triggers_estop(self, runtime: RobotRuntime) -> None:
         runtime.submit(RobotCommand.move(linear_mps=0.2))
@@ -115,7 +128,8 @@ class TestWatchdogIntegration:
         assert runtime.state.state is RobotState.ESTOP
         assert runtime.registry.motors.gate_state() is GateState.ESTOP
 
-    def test_low_battery_triggers_estop(self, runtime: RobotRuntime) -> None:
+    def test_low_battery_triggers_estop(self, tmp_path, monkeypatch) -> None:
+        runtime = _protecting_runtime(tmp_path, monkeypatch)
         runtime.hardware.battery.set_voltage(6_000)  # below critical 6200
         events = [
             e
@@ -124,14 +138,27 @@ class TestWatchdogIntegration:
         ]
         assert any(e.startswith("estop-battery-") for e in events)
         assert runtime.state.state is RobotState.ESTOP
+        runtime.shutdown(clean=True, reason="test teardown")
 
-    def test_battery_estop_is_latched(self, runtime: RobotRuntime) -> None:
+    def test_battery_estop_is_latched(self, tmp_path, monkeypatch) -> None:
+        runtime = _protecting_runtime(tmp_path, monkeypatch)
         runtime.hardware.battery.set_voltage(6_000)
         for _ in range(25):
             runtime.tick(0.05)
         assert runtime.state.state is RobotState.ESTOP
         result = runtime.submit(RobotCommand.move(linear_mps=0.1))
         assert not result.ok
+        runtime.shutdown(clean=True, reason="test teardown")
+
+    def test_low_battery_advisory_does_not_estop(self, runtime: RobotRuntime) -> None:
+        # robot.default.yaml carries protect_motion=false (operator override):
+        # battery is advisory, telemetry real, motion NOT vetoed.
+        runtime.hardware.battery.set_voltage(6_000)
+        events = [e for _ in range(25) for e in runtime.tick(0.05)]
+        assert not any(e.startswith("estop-battery-") for e in events)
+        assert runtime.state.state is RobotState.READY
+        result = runtime.submit(RobotCommand.move(linear_mps=0.1))
+        assert result.ok
 
 
 class TestGracefulShutdown:

@@ -41,6 +41,9 @@ class MotorService:
                 cmd.brake,
             )
         else:
+            # Reset the controller so a start kick (or any ramp state) armed by
+            # this cycle cannot survive the veto and fire once the gate reopens.
+            self.controller.reset()
             self.link.send_motor(0, 0, brake=True)
             logger.warning("motor REJECTED (%s); full stop commanded", decision.reason)
         return decision

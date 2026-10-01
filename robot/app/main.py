@@ -192,7 +192,8 @@ class RobotRuntime:
         if self._tick_count % health_every == 0:
             report = self.health.sample()
             events.append("health")
-            if report.battery_health in (BatteryHealth.LOW, BatteryHealth.CRITICAL):
+            if (self.config.battery.protect_motion
+                    and report.battery_health in (BatteryHealth.LOW, BatteryHealth.CRITICAL)):
                 self.registry.motors.emergency_stop(
                     "battery", f"battery {report.battery_health.value} "
                                f"({report.battery_mv} mV)"

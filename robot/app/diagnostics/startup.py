@@ -121,7 +121,11 @@ class StartupDiagnostics:
             StartupCheck(
                 "esp32-link",
                 ok=esp32_ok,
-                detail="ESP32 reachable (simulated)" if esp32_ok else "ESP32 not reachable",
+                detail=(
+                    "ESP32 reachable (real)" if esp32_ok and not self.hardware.simulated
+                    else "ESP32 reachable (simulated)" if esp32_ok
+                    else "ESP32 not reachable"
+                ),
             )
         )
 

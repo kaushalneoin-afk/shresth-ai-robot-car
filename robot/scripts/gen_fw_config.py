@@ -68,6 +68,11 @@ def render_wiring(hw) -> str:
 def render_runtime(hw, robot) -> str:
     c = hw.controller
     battery = robot.battery
+    # protect_motion=False (advisory battery): the ESP32 must not clamp motors
+    # on battery — thresholds 0 make low()/critical() impossible (battery.h:
+    # mv > 0 && mv <= threshold). Telemetry (BATTERY_RESP mV) keeps flowing.
+    low_mv = battery.low_voltage_mv if battery.protect_motion else 0
+    critical_mv = battery.critical_voltage_mv if battery.protect_motion else 0
     lines = [
         HEADER.rstrip("\n"),
         f"#define FW_UART_BAUD {c.baudrate}",
@@ -78,8 +83,9 @@ def render_runtime(hw, robot) -> str:
         "// Battery ADC calibration (UNVERIFIED until bench-verified).",
         f"#define FW_ADC_FULLSCALE_MV {c.battery_adc_fullscale_mv}",
         f"#define FW_BATTERY_DIVIDER_X100 {c.battery_divider_x100}",
-        f"#define FW_BATTERY_LOW_MV {battery.low_voltage_mv}",
-        f"#define FW_BATTERY_CRITICAL_MV {battery.critical_voltage_mv}",
+        "// Battery motion clamps disabled (protect_motion=false -> advisory only).",
+        f"#define FW_BATTERY_LOW_MV {low_mv}",
+        f"#define FW_BATTERY_CRITICAL_MV {critical_mv}",
         "",
     ]
     return "\n".join(lines)

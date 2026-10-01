@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class LoggingConfig(BaseModel):
@@ -43,6 +43,54 @@ class MotionLimits(BaseModel):
     max_yaw_deg_s: float = 180.0
     acceleration_duty_per_s: float = 60.0
     deadzone_duty: int = 3
+
+    # -- start kick (bench-measured stiction compensation) ----------------- #
+    # On the real chassis, duty below ~60 does not overcome motor stiction: the
+    # motors beep without turning. A start kick briefly drives a wheel that has
+    # just transitioned from stopped to commanded motion at `start_kick_duty`,
+    # then lets the normal acceleration ramp settle to the requested duty. The
+    # kick NEVER replaces the requested duty and is bounded in time.
+    start_kick_enabled: bool = True
+    start_kick_duty: int = 60
+    start_kick_duration_s: float = 0.15
+    # Duty at or above this never needs a kick (already past the stiction
+    # floor), so the kick is skipped to avoid an unnecessary step.
+    start_kick_threshold_duty: int = 60
+
+    @field_validator("start_kick_duty")
+    @classmethod
+    def _kick_duty_positive(cls, value: int) -> int:
+        if value <= 0:
+            raise ValueError("start_kick_duty must be positive to clear stiction")
+        return value
+
+    @field_validator("start_kick_duration_s")
+    @classmethod
+    def _kick_duration_positive(cls, value: float) -> float:
+        if value <= 0:
+            raise ValueError("start_kick_duration_s must be positive")
+        return value
+
+    @field_validator("start_kick_threshold_duty")
+    @classmethod
+    def _kick_threshold_positive(cls, value: int) -> int:
+        if value <= 0:
+            raise ValueError("start_kick_threshold_duty must be positive")
+        return value
+
+    @model_validator(mode="after")
+    def _kick_never_exceeds_max_duty(self) -> MotionLimits:
+        """A kick may never drive a wheel past `max_duty`.
+
+        The controller also clamps defensively, but an inconsistent config is a
+        setup error and must fail loudly rather than silently saturate.
+        """
+        if self.start_kick_duty > self.max_duty:
+            raise ValueError(
+                f"start_kick_duty ({self.start_kick_duty}) must not exceed "
+                f"max_duty ({self.max_duty})"
+            )
+        return self
 
 
 class CalibrationConfig(BaseModel):
@@ -80,11 +128,20 @@ class Esp32Config(BaseModel):
 
 
 class BatteryConfig(BaseModel):
-    """2S Li-ion thresholds, millivolts as read by the ESP32 ADC."""
+    """2S Li-ion thresholds, millivolts as read by the ESP32 ADC.
+
+    `protect_motion` gates whether a low/critical battery blocks motion.
+    With it `False` the battery is ADVISORY ONLY (telemetry is still real and
+    labelled) and the operator is responsible for monitoring the pack (e.g.
+    with an external meter). This disables the Pi safety gate battery veto AND
+    the ESP32 firmware low/critical motor clamp (thresholds regenerate to 0).
+    Re-enable (default `True`) for any unattended/autonomous operation.
+    """
 
     low_voltage_mv: int = 6_600
     critical_voltage_mv: int = 6_200
     full_voltage_mv: int = 8_400
+    protect_motion: bool = True
 
 
 class CommandConfig(BaseModel):

@@ -87,6 +87,16 @@ class TestTelemetryVetoes:
         assert decision.rejected
         assert "battery" in decision.reason
 
+    def test_low_battery_advisory_with_protect_motion_off(self) -> None:
+        from app.config.models import BatteryConfig
+
+        gate = SafetyGate(RobotConfig(battery=BatteryConfig(protect_motion=False)))
+        gate.arm()
+        ctx = SafetyContext(battery_ok=False, front_clearance_cm=100.0,
+                            rear_clearance_cm=100.0)
+        decision = gate.filter(_move_cmd(), ctx)
+        assert decision.approved
+
     def test_forward_obstacle_below_clearance_vetoes(self) -> None:
         gate = _gate()
         gate.arm()

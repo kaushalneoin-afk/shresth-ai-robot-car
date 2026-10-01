@@ -21,8 +21,7 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-from app.communication.link import Esp32LinkClient, SerialLink, LinkError  # noqa: E402
-from app.communication.protocol import parse_sonar  # noqa: E402
+from app.communication.link import Esp32LinkClient, LinkError, SerialLink  # noqa: E402
 
 FIELD_ORDER = ["front_left", "front_center", "front_right", "rear"]
 

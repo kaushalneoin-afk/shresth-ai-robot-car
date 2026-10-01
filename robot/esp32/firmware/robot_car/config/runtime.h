@@ -11,5 +11,6 @@
 // Battery ADC calibration (UNVERIFIED until bench-verified).
 #define FW_ADC_FULLSCALE_MV 3300
 #define FW_BATTERY_DIVIDER_X100 403
-#define FW_BATTERY_LOW_MV 6600
-#define FW_BATTERY_CRITICAL_MV 6200
+// Battery motion clamps disabled (protect_motion=false -> advisory only).
+#define FW_BATTERY_LOW_MV 0
+#define FW_BATTERY_CRITICAL_MV 0

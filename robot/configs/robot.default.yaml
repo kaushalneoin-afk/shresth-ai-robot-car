@@ -21,6 +21,31 @@ motion:
   max_yaw_deg_s: 180.0
   acceleration_duty_per_s: 60.0
   deadzone_duty: 3
+  # Start kick: bench-measured stiction floor on the real chassis is ~duty 60
+  # (below that the motors beep without turning). A wheel that has just left a
+  # stopped state is driven briefly at start_kick_duty, then the normal
+  # acceleration ramp settles to the requested duty. Measured on 2026-10-01.
+  #
+  # DURATION is bench-derived, not guessed. A kick of duty 60 for 0.15 s was
+  # tried first and did NOT break stiction (user-observed: beep only, no
+  # rotation, 18 MOTOR frames ACKed). The 2026-09-28 approved motor bench is
+  # the governing record: duty 20 and duty 40 both turned the motors, but only
+  # when held for 0.4 s pulses; duty 5 never turned. So the kick length is set
+  # to that proven 0.4 s hold.
+  #
+  # DUTY was raised 60 -> 100 on 2026-10-01 after fitting an HX 2S D20
+  # 18650 pack (7.4 V nominal, 20 A BMS) to replace the thin pack that sagged
+  # 936 mV in one second. Motors are 6 V BO 100 rpm gearmotors, so on a
+  # stand with free wheels the L298N drop sits near its 1 A figure (~1.8 V)
+  # and the motor sees ~5.6 V at duty 100 — enough to clear stiction. Under
+  # floor load the drop rises toward 4.9 V and the motor is starved again,
+  # which is why the real fix is a MOSFET driver (TB6612FNG / DRV8833), not
+  # more supply voltage. 3S (11.1 V) is REJECTED: it would over-drive 6 V
+  # motors by up to ~80%.
+  start_kick_enabled: true
+  start_kick_duty: 100
+  start_kick_duration_s: 0.4
+  start_kick_threshold_duty: 60
 
 # Calibration is PLACEHOLDER — measure on the real chassis during the
 # hardware-test phase and update HERE (never in source code).
@@ -58,6 +83,13 @@ battery:
   low_voltage_mv: 6600
   critical_voltage_mv: 6200
   full_voltage_mv: 8400
+  # Operator decision (2026-09-30): battery is ADVISORY ONLY while the GPIO9
+  # divider is unreliable. `protect_motion: false` disables the Pi gate battery
+  # veto AND regenerates the ESP32 low/critical thermal clamps to 0 (no NACK
+  # from battery). The operator monitors the pack with an external meter.
+  # Rollback to unattended/autonomous safety: flip back to `true` (also deletes
+  # the false firmware thresholds), reflash ESP32, verify on stand.
+  protect_motion: false
 
 # Production vision (phase 4). Enables the perception loop; real capture
 # activates only when `camera_detected()` finds hardware, otherwise the

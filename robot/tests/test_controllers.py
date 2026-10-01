@@ -69,12 +69,15 @@ class TestRegistryComposition:
 
 class TestMotorController:
     def test_move_approved_and_stop(self, tmp_path: Path) -> None:
-        registry, _ = build_registry(tmp_path)
+        registry, config = build_registry(tmp_path)
         decision = registry.motors.set_velocity(LinearAngular(linear_mps=0.3))
         assert decision.approved
         assert registry.motors.gate_state() is GateState.ARMED
-        # controller ramp: 0.3 m/s -> 30 duty, ramped 6/cycle @ dt=0.1
-        assert registry.esp32.last_motor == (6, 6, False)
+        # Start kick: 0.3 m/s -> 30 duty requested, but a stopped wheel is
+        # kicked to start_kick_duty to break stiction, then settles. Read the
+        # value from the config so tuning the kick does not break this test.
+        kick = config.motion.start_kick_duty
+        assert registry.esp32.last_motor == (kick, kick, False)
         registry.motors.stop()
         registry.stop()
 
@@ -92,6 +95,31 @@ class TestMotorController:
         decision = registry.motors.set_velocity(LinearAngular(linear_mps=0.3))
         assert not decision.approved
         assert "obstacle" in decision.reason
+        registry.stop()
+
+    def test_veto_does_not_transmit_a_start_kick(self, tmp_path: Path) -> None:
+        """A safety veto must brake without ever sending the kick duty."""
+        registry, _ = build_registry(tmp_path)
+        registry.ultrasonic.backend.set_scenario({"front_center": 5.0})
+        registry.motors.set_velocity(LinearAngular(linear_mps=0.1))
+        assert registry.esp32.last_motor == (0, 0, True)
+        assert registry.motors.service.controller.kick_active is False
+
+    def test_veto_clears_kick_state_so_it_cannot_fire_later(
+        self, tmp_path: Path
+    ) -> None:
+        """After a veto, reopening the gate must not replay an armed kick."""
+        registry, config = build_registry(tmp_path)
+        registry.ultrasonic.backend.set_scenario({"front_center": 5.0})
+        registry.motors.set_velocity(LinearAngular(linear_mps=0.1))
+        assert not registry.motors.service.controller.kick_active
+
+        # Clear the obstacle; the next request starts from a clean controller.
+        registry.ultrasonic.backend.set_scenario({"front_center": 200.0})
+        registry.motors.set_velocity(LinearAngular(linear_mps=0.1))
+        assert registry.motors.service.controller.kick_active is True
+        kick = config.motion.start_kick_duty
+        assert registry.esp32.last_motor == (kick, kick, False)
         registry.stop()
 
 

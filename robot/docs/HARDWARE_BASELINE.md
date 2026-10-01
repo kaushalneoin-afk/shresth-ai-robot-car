@@ -7,7 +7,8 @@
 ## Target (Pi)
 
 Verified via SSH (user `krptech`; IP changes between networks, current session
-was `10.199.149.245`):
+was `192.168.1.60`; earlier in the same day `10.172.42.245` stopped responding
+and the Pi reappeared on a different network):
 
 | Fact | Value | Source |
 | --- | --- | --- |
@@ -150,6 +151,381 @@ bench connection resets the ESP32 (fresh WATCHDOG_STOP until the first
 heartbeat). Arduino core panic traces go to UART0 (GPIO43/44), NOT the USB port,
 so crash-loop firmware looks like "ROM boot banner + silence".
 
+### Battery ADC reconnect (session 2026-09-30, after the earlier 0 mV reports)
+
+Context: several consecutive reads reported `battery: 0 mV`, and the baseline
+hint ("floating = ~0mV", GPIO9 tap) plus the "motors run on connecting GPIO9"
+anomaly were both on record. Root cause was two-fold:
+
+1. **Probe artifact (must be documented):** the firmware's battery EMA has not
+   sampled yet right after the port-open reset. Polling `BATTERY_POLL` at
+   `uptime_ms=7` returns `0 mV` even with the pack connected (battery EMA
+   starts at 0). Earlier "0 mV" diagnostics were therefore **NOT** proof of a
+   wiring fault. Reliable procedure: open the link, **sleep ~3 s**, then poll
+   (verified: 3 polls 1 s apart returned 7588/7596/7588 mV stable). `esp32_diag.
+   py battery` polls immediately and can falsely report 0 mV; the proven probe
+   is: `open -> sleep(3) -> read_battery_mv()`.
+2. **Physical rework (user done this session):** the GPIO9 divider top-leg
+   (1k ohm from the pack rail) was reconnected. Battery now reports a healthy
+   rest voltage.
+
+| Fact | Value | Source |
+| --- | --- | --- |
+| Battery rest after rework | **7588-7596 mV**, stable +/- 4 mV | 3 polls, session 2026-09-30 |
+| Status flags after 3 s settle | `0x82` = `WATCHDOG_STOP` + `POWERED_ON`; `SONAR_FAULT` (0x08) cleared vs the earlier `0x8a`, implying all four sonar channels valid at that poll | STATUS, session 2026-09-30 |
+| Motor frames | none sent this session; `mo` unchanged | DIAG STATS |
+| Pack target for motor work | rest >= ~6.6 V (caution threshold 6600 mV per configs); 7.59 V rest is green | config + session |
+
+Standing care note: the "motors run on connecting GPIO9" anomaly is still
+UNRESOLVED as a coupling (see that section); the rework touched only the divider
+wire, and motor power (ENA/ENB) was confirmed removed before any connection.
+
+### Battery motion protection BYPASS (operator decision, session 2026-09-30)
+
+The GPIO9 battery sense network became unreliable again after the rework: with
+the pack at ~7.6 V the ESP32 began reporting a constant **~2100 mV (ADC node
+~0.52 V, should be ~1.88 V)** — a valid `BATTERY_RESP` 0x0000 also recurred
+often enough to latch the Pi battery E-stop at healthy rest voltages. The
+operator decided to stop chasing the harness, demote battery to **advisory
+only**, and monitor the pack with an external digital meter.
+
+| Fact | Value | Source |
+| --- | --- | --- |
+| Operator decision | battery protection disabled on the Pi AND on the ESP32; human owns pack monitoring | user statement 2026-09-30 |
+| Pi config | `robot.default.yaml` `battery.protect_motion: false` | session |
+| Pi gate behavior | battery veto + battery E-stop skipped; telemetry still real (mV labelled `real`, health LOW/CRITICAL still computed) | gate.py:102 / main.py:tick |
+| ESP32 firmware | `FW_BATTERY_LOW_MV`, `FW_BATTERY_CRITICAL_MV` regenerated to 0 → `low()`/`critical()` impossible (motor clamp off) | `gen_fw_config.py` + `config/runtime.h` session 2026-09-30 |
+| Telemetry | `BATTERY_RESP` still returns the (currently unreliable) mV value | firmware battery.cpp |
+| Battery sense state | **COMPROMISED/UNTRUSTED** — reads ~2100 mV flat at ~7.6 V pack; a genuine pack check via meter is PENDING | session probe |
+| Rollback | set `protect_motion: true`, regen firmware config, reflash ESP32, stand re-bench | this file |
+
+### Phase 5 — real runtime chain bench (session 2026-09-30, NO motor frames)
+
+First full `hardware-test` runtime pass on the Pi with the new real backends
+(`app/hardware/real/backends.py` + registry real branch). Every value below is
+REAL hardware truth; the harness (`scripts/bench_runtime.py`) never sent a
+MOTOR frame.
+
+| Fact | Value | Source |
+| --- | --- | --- |
+| Startup | `STARTUP_OK True`; all 7 critical checks PASS | bench_runtime.py run |
+| Backends | motor/ultrasonic/battery/esp32 = `real`; audio/display/nav/mission/ai = `sim` (honest labels) | registry.backends() |
+| Link | ESP32 reachable (real), gate ARMED, state READY | startup + status |
+| Heartbeat/watchdogs | 100 ticks, heartbeat fed 100x, PI watchdogs never expired, ESP32 never went WATCHDOG_STOP mid-run | bench_runtime.py run |
+| Battery | 7582 mV at startup, **7571 mV** after ~6 s ticks → health `ok`, battery_ok=True | health.sample() + BATTERY_RESP |
+| Sonar (real, simulated=False) | FL 183 cm, FC 186 cm, FR 247 cm, rear 84 cm — all four channels valid | SONAR_ALL via RealUltrasonic |
+| Clearances | front_clearance_cm 183.0, rear_clearance_cm 84.0 | health.sample() |
+| Shutdown | clean, `shutdown complete (clean=True)`, motors brake path exercised with link open | runtime.shutdown() |
+
+Implementation notes verified on the bench:
+- `SerialLink.open()` is idempotent — the factory opens the link once (3.0 s
+  battery-EMA settle), and `RealEsp32Controller.start()`'s `open()` is a no-op
+  (no double reset).
+- A 0 mV `BATTERY_RESP` is reported as `None` (unknown) by `RealBatteryMonitor`
+  so the gate refuses motion rather than believing a stale 0 mV.
+- The controller registry excludes an absent `camera` (real mode passes
+  `camera=None`) instead of calling `.start()` on None.
+- `PIEBOT_UART_PORT=/dev/ttyACM0` env override selects the bench USB-CDC link
+  without editing `configs/hardware.yaml` (default stays `/dev/ttyS0`).
+
+### Motor polarity bench PASSED (session 2026-10-01, wheels LIFTED)
+
+The mandatory stand test ran **through the full software chain**
+(`MotorController -> MotorService -> SafetyGate -> ESP32 -> L298N`) using
+`scripts/bench_motor.py` (no raw duty / raw frame path).
+
+| Fact | Value | Source |
+| --- | --- | --- |
+| Gate | approved both pulses with all four sonars valid (`gate approved=True reason='approved'`), no battery veto | bench_motor.py run |
+| ESP32 | MOTOR frames ACKed in BOTH directions; `bav=0/0` live (battery clamps OFF); no MOTOR_FAULT, no ESTOP | bench + `diag WATCHDOG_CFG` |
+| duty 30 (0.3 m/s) | **beeps only, NO rotation** — motors need a start kick above stiction (resolved by the start kick below) | user-observed |
+| duty 60 (0.6 m/s) | **visible rotation**; FORWARD pulse -> both wheels forward, REVERSE pulse -> both wheels backward | **user-observed, direction confirmed** |
+| Direction | both wheels spin the same way in both commands (polarity verified) | user-observed |
+| NACKs during pulse | `0x88` only (transient single-sensor sonar no-echo) — fail-closed hold, auto-retry, frames eventually ACKed | bench logs |
+| Sonar (4/4 valid) | after flash: FL 78-192, FC 57-147, FR 33-289, rear 23-211 cm across runs | probe + bench |
+| Battery (advisory) | readings 9760-13294 mV — **garbage while GPIO9 is floating** (divider removed); no clamps anyway | bench |
+
+**Why the ESP32 kept running OLD firmware (investigation lesson):**
+`arduino-cli upload` silently reuses its **build cache**, so repeated "reflashes"
+wrote the SAME stale binary (old `bav=6200/6600` beahviour, dead sonars) while
+`build_pie2/robot_car.ino.bin` (fresh, `bav=0/0`) was never uploaded. Evidence:
+full 4 MB flash read-back had only one app (app0 @ 0x10000, piebot string @
+0x10131; app1 @ 0x150000 all 0xFF; otadata `01 00 00 00`), and the read-back
+differed from the fresh build at byte 177. RESET: flash with esptool directly
+(exact command below) or purge the arduino cache before `arduino-cli upload`.
+
+```
+~/.arduino15/packages/esp32/tools/esptool_py/5.3.1/esptool --chip esp32s3 \
+  --port /dev/ttyACM0 --baud 460800 write_flash 0x10000 build_pie2/robot_car.ino.bin
+```
+
+After this flash, live `diag` reports `piebot-esp32 2.0.0`, `WATCHDOG_CFG bav=0/0`,
+`SELF_TEST sonar_valid=1`, and **all four sonars read real distances**. The
+previously "dead" sonars were a stale-firmware symptom, not hardware.
+
+**GPIO9 sonar-isolation experiment (this session):** tying GPIO9 to GND gave
+battery 0 mV -> `None` (unknown); removing the tie leaves GPIO9 floating and the
+ADC reports meaningless 9760-13294 mV values. Recommend keeping GPIO9 **tied to
+GND** for stable telemetry. The GPIO9 state does NOT affect the sonars (death
+was firmware, proven by flash above).
+
+**Sonar environment note:** a channel aimed at a far surface (> ~2.5 m) throws
+occasional no-echo timeouts (fail-closed `0x88`). Placing solid targets 30-80 cm
+from each sensor stabilises all four channels; this is normal HC-SR04 behaviour.
+
+`UNVERIFIED` (still open for motor bench): per-motor individuation (both motors
+of a side always move together; nothing isolated one motor from its mate), the
+09-28 "motors run on connecting GPIO9" anomaly (re-check with ENA/ENB jumpers
+removed), physical e-stop button (NOT INSTALLED), multimeter battery
+calibration.
+
+**Safety note (battery bypassed):** with `bav=0/0`, the ESP32 no longer
+auto-cuts on low pack voltage. The 09-28 finding that the pack cannot sustain
+duty 100 (instant ~936 mV sag, crossing the former 6600 mV threshold) still
+stands, but the protection is now the **operator's meter**, not firmware. Do
+not run duty 100 long without monitoring the pack externally.
+
+### Obstacle stop on the move — PASSED (session 2026-10-01, wheels on floor)
+
+Box placed in front of the robot (FC read ~13-14 cm), then a forward pulse was
+commanded at 0.6 m/s. **Both safety layers stopped it independently:**
+
+| Layer | Behaviour | Source |
+| --- | --- | --- |
+| Pi gate (25 cm) | refused EVERY forward attempt: `gate approved=False reason='forward obstacle at 7cm < 25cm'`, full stop commanded each time | bench + safety logs |
+| ESP32 (15 cm) | set `OBSTACLE_STOP` (flags `0x84`/`0x8c`) and **NACKed all 11 reverse attempts** — `NO MOTION SENT` | STATUS + bench |
+| Outcome | robot did **not** push into the box; reverse was also refused while the box was behind | user-observed |
+| Link | `ce=0`, `es=0`, clean shutdown, `FINAL_GATE armed` | DIAG STATS |
+
+This is the AGENTS rule-1 chain working under real motion: the Pi never
+commanded past the obstacle, and the ESP32 refused independently even when the
+Pi asked.
+
+### Differential steering — arcs PASSED, pure pivot NOT ACHIEVABLE (session 2026-10-01)
+
+| Fact | Value | Source |
+| --- | --- | --- |
+| Pure pivot (`angular 0.6 rps`, linear 0) | **beep only, no rotation** — controller computes `0.6 x track_half(0.095) = 0.057 m/s` per wheel = **duty +-6**, far below the ~60 stiction threshold | controller.py math + user |
+| Yaw limit | `max_yaw_deg_s: 180` = 3.14 rad/s; at that limit a pivot gives only +-0.30 m/s = duty +-30 — **still under stiction** | config |
+| Arcs (`linear 0.6 + angular 2.0 rps`) | **turned — user-confirmed both directions** (left arc then right arc) | bench runs |
+| Arc duty split | left `0.6-2.0x0.095=0.41 m/s` = duty 41, right `0.6+0.19=0.79 m/s` = duty 79 | controller.py |
+| Link | `mo=32`, `na=0` (zero NACKs), `ce=0`, `es=0`, clean shutdown | DIAG STATS |
+
+**Design finding — pivot vs stiction conflict:** pure turn-in-place CANNOT break
+the motors free inside the current `max_yaw_deg_s: 180` limit, because the
+differential mix of any legal yaw rate keeps both wheels under the ~60 duty
+stiction floor. Steering on this hardware must therefore be an **arc**
+(linear + angular), or the yaw limit must be raised AND a start-kick ramp
+added. `nav.turn_speed_rps: 0.5` (the value `choose_safe_intent` uses for
+AVOIDING turns) is **far too weak to move the robot** — it maps to duty ~5 and
+will beep in place. This must be fixed in config before any autonomous
+obstacle-avoidance run, or avoidance turns will not actually turn.
+
+`UNVERIFIED`: sustained arc turn radius, straight-line odometry accuracy, and
+whether the two motors of a side differ in speed (the 09-28 "one motor too
+slow" note) now that real turns are possible.
+
+### First WHEELED drive — PASSED (session 2026-10-01, wheels on floor)
+
+Supervised first motion on the ground through the full chain
+(`MotorController -> MotorService -> SafetyGate -> ESP32 -> L298N`) with the
+operator at the power switch (no physical e-stop installed yet). Cleared
+floor, 4/4 sonars valid, `bench_motor.py --linear-mps 0.6 --pulse-s 2.0`.
+
+| Fact | Value | Source |
+| --- | --- | --- |
+| Motion | **robot drove forward then reversed on the floor — user-confirmed** | user-observed |
+| Gate | approved both pulses; `FINAL_GATE armed` at end | bench run |
+| Motor frames | `mo=30` (30 MOTOR frames reached the ESP32), `ce=0` CRC errors, `es=0` e-stops | `DIAG STATS` |
+| Battery | `None` (GPIO9 tied to GND; advisory only) — monitor pack with external meter | bench run |
+| Sonar | 4/4 valid before both pulses (e.g. FL 45 / FC 142 / FR 236 / R 202 cm) | bench run |
+| NACKs | transient only (`0x88` sonar, `0x84` obstacle) — fail-closed holds, auto-retried | bench run |
+| Shutdown | clean, `shutdown complete (clean=True)` | runtime.shutdown() |
+
+**Stiction finding (matters for ground use):** duty 30 (0.3 m/s) only beeps and
+does NOT rotate; the wheels need the higher duty (~60) to break stiction. All
+verified ground motion used 0.6 m/s. Ground speed planning must respect this
+dead-zone: low commanded speeds will not move the robot.
+
+**Resolved for low speeds** by the start kick below: a 0.1 m/s request now moves
+the wheels on the stand via a bounded duty-100 / 0.4 s kick. Low-speed floor
+motion is still UNVERIFIED because the kick has only been proven with the wheels
+lifted.
+
+`UNVERIFIED` (next): sustained straight-line odometry accuracy, turn-in-place
+on floor, obstacle-stop distance on the move, physical e-stop button, per-motor
+individuation.
+
+## Start kick (actuator fix) — BENCH-VERIFIED ON LIFTED WHEELS (session 2026-10-01)
+
+Deterministic, bounded start kick added to `app/safety/controller.py` to address the
+duty-~60 stiction floor recorded above. Per-channel state, counted down by `dt` (no
+wall clock), so behaviour is deterministic.
+
+| Field | Deployed value | Meaning |
+| --- | --- | --- |
+| `start_kick_enabled` | `true` | master switch |
+| `start_kick_duty` | `100` | duty emitted during the kick |
+| `start_kick_duration_s` | `0.4` | kick length, then normal ramp settles |
+| `start_kick_threshold_duty` | `60` | requests >= this need no kick |
+
+Engages **only** on a stopped -> moving edge or a direction reversal, and only when
+`|requested duty| < start_kick_threshold_duty`. Never while stopping, never while
+already driven, never when the request already clears the floor. The emitted duty
+during a kick is the KICK duty, not the requested duty; once the kick expires the
+channel ramps back to the request at `acceleration_duty_per_s`, so a kick can never
+become a permanent override.
+
+**Measured duty sequence (Pi, `venv`, real config, no hardware attached)** — read-only,
+deterministic, no motor frames sent:
+
+| Target | Sequence (left, right) per 0.1 s cycle |
+| --- | --- |
+| `linear 0.1 m/s` (duty 10) | `(60,60) (60,60) (54,54) (48,48) (42,42) (36,36) (30,30) (24,24)` -> settles to 10 |
+| `linear -0.1 m/s` | `(-60,-60) (-60,-60) (-54,-54) ...` -> settles to -10 |
+| `angular 0.5 rps` (duty +-4.75) | `(-60,60) (-60,60) (-54,54) (-48,48) ...` — each side kicked independently |
+| `linear 0.6 m/s` (duty 60) | `(6,6) (12,12) (18,18) (24,24)` — **no kick**, plain ramp |
+
+The `0.15 s` duration did **not** work: with `start_kick_duty 60` the wheels
+beeped without rotating. `0.4 s` at duty `100` did work — see the bench results
+below. Duty `100` exceeds every duty in the earlier approved record (which topped
+out at 52) and was only viable after the 2S BMS was reconnected and the pack
+properly charged.
+
+### Safety properties (unit-verified)
+
+- Kick is computed in the controller *before* `SafetyGate.filter()`, so the gate
+  evaluates the duty the wheel actually receives, obstacle direction included.
+- `MotorService.request()` now calls `controller.reset()` on a veto
+  (`app/safety/service.py:43`), so an armed kick cannot fire after the gate reopens.
+  Previously a rejected request braked but left kick state armed.
+- `stop()` / `emergency_stop()` already called `controller.reset()`, which now also
+  clears kick state.
+- No watchdog, gate rule, or ESTOP logic was modified.
+
+### Bug found and fixed while implementing
+
+The first `field_validator` used `info.data.get("max_duty")`, which is not yet
+populated for that field order, so it never ran. `MotionLimits(max_duty=50)`
+therefore constructed happily and the controller **emitted duty 60, above
+`max_duty`**. Fixed two ways: a `model_validator(mode="after")` that rejects
+`start_kick_duty > max_duty`, plus a defensive `min(start_kick_duty, max_duty)`
+clamp in the controller.
+
+### Bench results — A and B PASS on lifted wheels
+
+Wheels LIFTED for every run. Full safety chain, real ESP32 + real sonar + real
+motors, `scripts/bench_motor.py`. All runs against
+`start_kick_duty=100`, `start_kick_duration_s=0.4`.
+
+Precondition: all four HC-SR04s need a flat target at ~21-60 cm. Without them
+individual sensors return `None`, the ESP32 answers `SONAR_FAULT` (`0x88`), and
+commands fragment badly enough to be unmeasurable (`na=22 mo=4` in one earlier
+run). With targets in place, sonar was 4/4 for every cycle of every run below.
+
+| # | Test | Telemetry | Visual (user-observed) |
+| --- | --- | --- | --- |
+| A-1 | Straight FWD `0.1 m/s`, 2.0 s, duty 100 kick | `frx=243 ce=0 na=0 es=0 mo=44`, `ACKed=True NACKed=0` | **rotated forward** |
+| A-2 | Straight REV `-0.1 m/s`, 2.0 s | same run, `NACKed=0` | **rotated backward** |
+| B-1 | Pivot CCW `angular +0.5 rps`, 2.0 s | `frx=243 ce=0 na=0 es=0 mo=44`, `NACKed=0` | **rotated CCW** |
+| B-2 | Pivot CW `angular -0.5 rps`, 2.0 s | `NACKed=0` | **rotated CW** |
+
+Both A and B now pass. The duty-`100` / `0.4 s` kick clears the stiction floor on
+both channels independently, and the chain ran with **zero** NACKs, zero comm
+errors, and zero E-stops.
+
+Still UNVERIFIED (none of these were run or are claimed):
+
+| # | Test | Result |
+| --- | --- | --- |
+| C | Nav-avoidance turn actually moves wheels | NOT RUN |
+| D | Obstacle stop distance on the move | NOT RUN |
+| E | ESP32 NACK handling under real sonar fault | NOT RUN (NACKs observed, cause was absent sonar targets) |
+| F | No run-on after stop | NOT RUN |
+| G | Heartbeat/watchdog healthy over a long run | FAILING — see open fault below |
+
+**Floor use is still blocked.** A and B only prove the wheels turn on the stand.
+Sustained floor driving, odometry, and stop distance all remain untested, and the
+heartbeat fault below is a real hazard for any navigation run.
+
+## OPEN FAULT — Pi/ESP32 link heartbeat loss, session 2026-10-01
+
+**Symptom.** The Pi-side `esp32-heartbeat` watchdog fires
+(`no heartbeat for >2.0s`) and **latches ESTOP**, while the ESP32 is otherwise
+alive and responsive (telemetry keeps advancing right up to the trip). Reproduced
+in `scripts/bench_sonar_map.py` on two separate runs, each tripping around
+**cycle 5 of 12**, with sonar 4/4 both times. Earlier it also aborted
+`scripts/bench_motor.py` with `es=4 mo=0`.
+
+**It did NOT fire during the two successful A/B motor benches** above
+(`es=0` in both, `frx=243 mo=44`). So it is intermittent and load-dependent, and
+the motion runs completed clean. Do not treat the A/B passes as evidence the link
+is healthy.
+
+**Not sonar I/O starvation.** Initially suspected; **disproved**:
+
+- `SONAR_MAX_WAIT_US = 30000` (`esp32/.../src/sonar.h:17`) — `pulseIn` is bounded, so
+  one echo read blocks the ESP32 for at most **30 ms**, not seconds.
+- The ESP32 samples one sensor per `loop()` turn with a 20 ms settle, so a full
+  4-sensor sweep is ~200 ms.
+
+**Not the OS.** `dmesg -T` on the Pi is clean: no OOM kills, no driver errors, no
+`pulseIn` overruns, and no USB disconnect/reconnect of `/dev/ttyACM0`. The only USB
+enumeration event was a USB optical mouse, unrelated. Whatever stalls is **inside
+the ESP32 firmware's serial loop**, which the Pi kernel cannot see.
+
+**Earlier hypothesis now considered unlikely.** A stream desync in
+`Esp32Controller._transact()` (`link.py:389-400`) was suspected, because
+`heartbeat_ok()` (`link.py:404`) only feeds the watchdog on a real PING->PONG round
+trip and `_transact()` discards unexpected frames. Desync would predict
+corrupted *values*, and it does not fit the current data: with valid sonar targets
+every reading is plausible and the stream stays in sync for 243 frames across
+both benches. **Do not act on this theory** without raw serial capture.
+
+**Next step (do not shortcut).** Capture raw serial bytes across a stall and
+confirm genuine ESP32 stall vs. desync vs. partial frame before changing code.
+Do **not** "fix" this by raising `heartbeat_timeout_s`: that would weaken a
+working fail-closed watchdog to hide a comms bug. The ESP32-side
+`esp32.watchdog.heartbeat_timeout_s` and the Pi-side watchdog both stay as-is.
+
+**Why this blocks the floor.** Any navigation run calls `scan()` continuously.
+A fail-closed trip mid-run is the correct safety response, but it means
+autonomous/avoidance driving cannot be trusted yet. A and B pass on the stand;
+that is a narrower claim.
+
+## Other host findings (session 2026-10-01)
+
+- Transient `OSError: [Errno 5] Input/output error` on `stat()` of
+  `state/robot_state.json` right after a reboot. **Not reproduced**; `dmesg` shows a
+  clean `mmcblk0p2` (`rw`, no I/O errors) and normal SD detection. Likely the
+  post-boot ext4 remount window. No action taken; watch for recurrence.
+- SD card is **96% full** (27 G used, 1.3 G free on a 29.7 G card). Not a cause of
+  the link fault, but worth reclaiming space.
+- Ethernet cable to the laptop never negotiated a link (Realtek GbE stayed
+  `Disconnected / 0 bps`); Pi `dmesg` confirms `bcmgenet eth0: Link is Down`. All
+  work in this session was done over **WiFi**.
+- Laptop WiFi also changed network mid-session (10.172.42.x -> 192.168.1.x), which
+  is why `10.172.42.245` became unreachable rather than the Pi being down.
+
+### Power path root cause (session 2026-10-01)
+
+The duty-30/60 stiction floor was **not** a controller or driver-logic problem.
+It was pack voltage:
+
+- The pack was built from 2 cells **without the 2S BMS**, and was undercharged.
+- User reconnected the 2S BMS in series and charged with a proper 2S CC/CV
+  charger. After that, `start_kick_duty 100` for `0.4 s` produced rotation on both
+  channels (tests A-1..B-2 above), where duty 60 for `0.15 s` had only beeped.
+- Reported battery telemetry remains **unusable**: GPIO9 is tied to GND, so
+  `bav=0/0` and the Pi reports `BATTERY None mV`. Pack voltage must be measured
+  with an external multimeter. Do not trust `bav` for any clamp decision.
+- L298N caveat for the future: it is rated 2 A DC per channel and two motors share
+  each channel, so there is real per-channel voltage drop under load. That may
+  still limit sustained speed even with a healthy pack. **UNVERIFIED** — no
+  multimeter measurement was taken under load.
+- Do **not** add a third bare cell to reach 3S. A 3S pack needs matched cells, a
+  proper 3S BMS, and a 12.6 V charger; the motor label was never confirmed as 12 V.
+
 ## Wiring (configs/hardware.yaml)
 
 All pin numbers are the config single-source. Bench verification is in progress;
@@ -158,8 +534,8 @@ it is driven on hardware.
 
 | Role | Pin (config) | Status |
 | --- | --- | --- |
-| L298N ENA/IN1/IN2 | 12/13/14 | **driven and verified**: both left motors moved on command at duty 20/40/52 |
-| L298N ENB/IN3/IN4 | 8/10/11 | **driven and verified**: both right motors moved on command at duty 20/40 |
+| L298N ENA/IN1/IN2 | 12/13/14 | **driven and verified**: both left motors moved at duty 20/40/52; **direction verified 2026-10-01** |
+| L298N ENB/IN3/IN4 | 8/10/11 | **driven and verified**: both right motors moved at duty 20/40; **direction verified 2026-10-01** |
 | Front-left/center/right HC-SR04 | trig 4/16/18, echo 6/17/5 | **HARDWARE VERIFIED** — real distances from all three (see HC-SR04 section) |
 | Rear HC-SR04 | trig 21, echo 7 | **HARDWARE VERIFIED** — real distances (see HC-SR04 section) |
 | Battery ADC | 9 | divider 1k/330 wired, `battery_divider_x100: 403`; firmware reports 7.2-7.4 V; **no multimeter cross-check** |

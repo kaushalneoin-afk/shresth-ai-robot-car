@@ -8,6 +8,7 @@ The factory is the ONLY place allowed to construct backends. Rules:
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field
 
 from app.config.models import HardwareConfig, RobotConfig
@@ -16,7 +17,6 @@ from app.diagnostics.logging_setup import get_logger
 from app.hardware.base import (
     BatteryMonitor,
     Camera,
-    HardwareUnavailableError,
     MotorDriver,
     UltrasonicArray,
 )
@@ -40,12 +40,17 @@ class HardwareBundle:
     camera: Camera | None
     simulated: bool
     names: dict[str, str] = field(default_factory=dict)
+    link: object | None = None  # Esp32LinkClient shared with the controllers
 
     def safe_shutdown(self) -> None:
         if self.motors is not None:
             self.motors.stop()
         if self.camera is not None:
             self.camera.close()
+        if self.link is not None:
+            close = getattr(self.link, "close", None)
+            if callable(close):
+                close()
 
     def __str__(self) -> str:  # pragmatic summary string
         kind = "simulated" if self.simulated else "real"
@@ -85,18 +90,47 @@ def _build_real(config: RobotConfig, hw: HardwareConfig) -> HardwareBundle:
     require_hardware_host("real hardware backends")
     check_device(hw.controller.uart_port, "ESP32 serial link")
 
+    from app.communication.link import Esp32LinkClient, SerialLink
+    from app.hardware.real.backends import (
+        BATTERY_SETTLE_S,
+        Esp32MotorDriver,
+        RealBatteryMonitor,
+        RealUltrasonic,
+    )
+
     logger.warning(
         "REAL hardware backends active. All values from here on are hardware "
         "truth, not simulation. Verify docs/HARDWARE_BASELINE.md before driving."
     )
 
-    # Intentionally not yet implemented: this branch is unreachable until the
-    # hardware-test phase wires ESP32MotorDriver/PiCamera over the serial link,
-    # and the ESP32 firmware is flashed and bench-verified.
-    raise HardwareUnavailableError(
-        "real hardware backends are scaffolding for the hardware-test phase; "
-        "construction is intentionally not implemented until devices are "
-        "connected and bench-verified."
+    link = Esp32LinkClient(
+        SerialLink(hw.controller.uart_port, baudrate=hw.controller.baudrate),
+        retries=1,
+    )
+    link.open()
+    # The firmware's battery EMA starts at 0 mV and needs one sample period
+    # before BATTERY_RESP is meaningful; settle once so startup diagnostics and
+    # the health monitor never see a stale 0 mV.
+    logger.info("real link open on %s; settling battery EMA for %.1fs",
+                hw.controller.uart_port, BATTERY_SETTLE_S)
+    time.sleep(BATTERY_SETTLE_S)
+
+    motors = Esp32MotorDriver(link)
+    ultrasonic = RealUltrasonic(link)
+    battery = RealBatteryMonitor(link)
+    return HardwareBundle(
+        motors=motors,
+        ultrasonic=ultrasonic,
+        battery=battery,
+        camera=None,
+        simulated=False,
+        link=link,
+        names={
+            "motors": "Esp32MotorDriver",
+            "ultrasonic": "RealUltrasonic",
+            "battery": "RealBatteryMonitor",
+            "camera": "off",
+        },
     )
 
 

@@ -8,7 +8,8 @@ Rules are strict-by-default:
   1. Gate must be ARMED (`arm()` after service start and ESP32 link OK).
   2. Any E-stop of any kind latches ESTOP until explicitly cleared.
   3. Lost Pi<->ESP32 heartbeat is an automatic E-stop (`watchdog`).
-  4. Battery low/critical is an automatic E-stop (`battery`).
+  4. Battery low/critical is an automatic E-stop (`battery`) unless
+     `battery.protect_motion` is false (advisory-only operator override).
   5. Obstacle closer than clearance in the commanded direction vetoes that
      motion (a purely-stop command is always allowed).
   6. Unknown hazard (sensor missing) with motion_required=True refuses.
@@ -99,7 +100,7 @@ class SafetyGate:
             self.request_estop("watchdog", "heartbeat not confirmed before command")
             return reject("heartbeat lost")
 
-        if not ctx.battery_ok:
+        if cfg.battery.protect_motion and not ctx.battery_ok:
             self.request_estop("battery", "battery below safe threshold")
             return reject("battery low")
 

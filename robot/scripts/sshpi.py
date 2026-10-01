@@ -26,10 +26,11 @@ def _resolve(env_name: str, default: str = "") -> str:
 
 
 def build_client() -> paramiko.SSHClient:
-    host = _resolve("PI_SSH_HOST", "10.61.7.245")
+    host = _resolve("PI_SSH_HOST", "10.172.42.245")
     user = _resolve("PI_SSH_USER", "krptech")
     password = _resolve("PI_SSH_PASS")
     port = int(_resolve("PI_SSH_PORT", "22"))
+    banner_timeout = int(_resolve("PI_SSH_BANNER_TIMEOUT", "40"))
 
     if not password:
         password = getpass.getpass(f"Password for {user}@{host}: ")
@@ -42,7 +43,7 @@ def build_client() -> paramiko.SSHClient:
         username=user,
         password=password,
         timeout=15,
-        banner_timeout=15,
+        banner_timeout=banner_timeout,
         auth_timeout=15,
         look_for_keys=False,
         allow_agent=False,
@@ -96,11 +97,18 @@ def download_file(remote_path: str, local_path: str) -> None:
 if __name__ == "__main__":
     try:
         import argparse
+        import time
 
         parser = argparse.ArgumentParser(description=__doc__)
         parser.add_argument("--upload", nargs=2, metavar=("LOCAL", "REMOTE"))
         parser.add_argument("--download", nargs=2, metavar=("REMOTE", "LOCAL"))
         parser.add_argument("--timeout", type=int, default=120)
+        parser.add_argument(
+            "--retry",
+            type=int,
+            default=0,
+            help="retry the whole operation this many times on SSH errors",
+        )
         parser.add_argument(
             "--sudo",
             action="store_true",
@@ -109,19 +117,30 @@ if __name__ == "__main__":
         parser.add_argument("args", nargs=argparse.REMAINDER, help="remote command verbatim")
         args = parser.parse_args()
 
-        if args.upload:
-            upload_file(args.upload[0], args.upload[1])
-            print(f"uploaded {args.upload[0]} -> {args.upload[1]}")
-        elif args.download:
-            download_file(args.download[0], args.download[1])
-            print(f"downloaded {args.download[0]} -> {args.download[1]}")
-        else:
+        def attempt():
+            if args.upload:
+                upload_file(args.upload[0], args.upload[1])
+                return f"uploaded {args.upload[0]} -> {args.upload[1]}"
+            if args.download:
+                download_file(args.download[0], args.download[1])
+                return f"downloaded {args.download[0]} -> {args.download[1]}"
             cmd = " ".join(args.args).removeprefix(" --")
             if not cmd:
                 parser.error("a command is required")
             status, text = run_command(cmd, timeout=args.timeout, sudo=args.sudo)
             print(text)
-            sys.exit(status)
+            raise SystemExit(status)
+
+        for attempt_index in range(args.retry + 1):
+            try:
+                print(attempt())
+                break
+            except Exception as exc:  # connectivity errors, retry-able
+                if attempt_index >= args.retry:
+                    raise
+                print(f"SSH error ({exc}); retrying {attempt_index + 1}/{args.retry}...",
+                      file=sys.stderr)
+                time.sleep(6)
     except paramiko.AuthenticationException:
         print("SSH authentication failed", file=sys.stderr)
         sys.exit(3)

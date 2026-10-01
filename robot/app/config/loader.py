@@ -80,6 +80,12 @@ def load_robot_config(path: str | os.PathLike | None = None) -> RobotConfig:
 def load_hardware_config(path: str | os.PathLike | None = None) -> HardwareConfig:
     config_path = _locate("hardware.yaml", path)
     data = _parse_yaml(config_path)
+    # Bench override: the ESP32 is on USB-CDC (/dev/ttyACM0) while the console
+    # still owns /dev/ttyS0. PIEBOT_UART_PORT keeps the config single-source
+    # without editing hardware.yaml per session.
+    port = os.environ.get("PIEBOT_UART_PORT")
+    if port:
+        data.setdefault("controller", {})["uart_port"] = port
     try:
         return HardwareConfig.model_validate(data)
     except ValidationError as exc:

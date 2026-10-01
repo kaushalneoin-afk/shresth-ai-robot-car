@@ -426,7 +426,10 @@ static void testDiagAndTelemetry() {
     CHECK(frames[0].payload_len == 9);
     CHECK((frames[0].payload[8] & 0x0F) == 0x0F);  // all 4 valid
 
+    #if FW_BATTERY_CRITICAL_MV > 0
     // Critical battery holds motors (level-based, like obstacle stop).
+    // Skipped when FW_BATTERY_CRITICAL_MV == 0 (protect_motion=false: battery
+    // is advisory-only, the operator owns pack monitoring).
     hal.adc_raw = 1000;  // ~0.8 V at pin -> ~3.2 V battery with the 403 divider
     for (int i = 0; i < 20; ++i) {  // let the battery EMA settle below critical
         hal.advance(200);
@@ -438,6 +441,7 @@ static void testDiagAndTelemetry() {
     runLoop(hal, brain);
     frames = decodeAll(hal.tx);
     CHECK(frames.size() == 1 && frames[0].frame_type == pie::FT_NACK);
+#endif
 }
 
 int main() {

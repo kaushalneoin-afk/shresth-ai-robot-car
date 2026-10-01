@@ -49,7 +49,9 @@ class TestCompute:
         assert cmd.brake is True
 
     def test_clamps_to_max_duty(self) -> None:
-        c = _controller(limits=MotionLimits(max_duty=50))
+        # start_kick_duty is capped to max_duty so the kick can never be the
+        # thing that violates the clamp.
+        c = _controller(limits=MotionLimits(max_duty=50, start_kick_duty=50))
         cmd = c.compute(LinearAngular(linear_mps=5.0), dt=1.0)
         assert abs(cmd.left_duty) <= 50
         assert abs(cmd.right_duty) <= 50
@@ -72,3 +74,124 @@ class TestCompute:
         c.compute(LinearAngular(linear_mps=0.6), dt=1.0)
         c.reset()
         assert c.last_duties == (0, 0)
+
+
+def _kick_controller(**overrides: object) -> DeterministicMotionController:
+    limits = MotionLimits(
+        start_kick_duty=60,
+        start_kick_duration_s=0.2,
+        start_kick_threshold_duty=60,
+        **overrides,  # type: ignore[arg-type]
+    )
+    return DeterministicMotionController(limits, CalibrationConfig())
+
+
+class TestStartKick:
+    """Bounded stiction compensation: kick on a start edge, then settle."""
+
+    def test_kicks_on_stopped_to_low_forward(self) -> None:
+        # 0.1 m/s -> 10 duty, well under the 60 duty stiction floor.
+        c = _kick_controller()
+        cmd = c.compute(LinearAngular(linear_mps=0.1), dt=0.1)
+        assert (cmd.left_duty, cmd.right_duty) == (60, 60)
+        assert c.kick_active
+
+    def test_kicks_on_stopped_to_low_reverse(self) -> None:
+        c = _kick_controller()
+        cmd = c.compute(LinearAngular(linear_mps=-0.1), dt=0.1)
+        assert (cmd.left_duty, cmd.right_duty) == (-60, -60)
+
+    def test_kicks_each_side_of_a_low_differential(self) -> None:
+        # w=+1.0 rad/s -> left -9.5 duty, right +9.5 duty; both below the floor.
+        c = _kick_controller()
+        cmd = c.compute(LinearAngular(angular_rps=1.0), dt=0.1)
+        assert (cmd.left_duty, cmd.right_duty) == (-60, 60)
+
+    def test_settles_to_requested_duty_after_kick_expires(self) -> None:
+        c = _kick_controller()
+        c.compute(LinearAngular(linear_mps=0.1), dt=0.1)  # kicks for 0.1 of 0.2 s
+        c.compute(LinearAngular(linear_mps=0.1), dt=0.1)  # kick expires here
+        # Now ramp back down at 60 duty/s * 0.1 s = 6 per cycle: 60 -> 54.
+        settled = c.compute(LinearAngular(linear_mps=0.1), dt=0.1)
+        assert (settled.left_duty, settled.right_duty) == (54, 54)
+        assert not c.kick_active
+        # And it keeps converging on the real request (10), never stuck at 60.
+        for _ in range(20):
+            cmd = c.compute(LinearAngular(linear_mps=0.1), dt=0.1)
+        assert cmd.left_duty == cmd.right_duty == 10
+
+    def test_kick_duration_is_bounded(self) -> None:
+        c = _kick_controller()
+        target = LinearAngular(linear_mps=0.1)
+        c.compute(target, dt=0.1)
+        assert c.kick_active
+        c.compute(target, dt=0.1)
+        assert not c.kick_active
+        # Long after the kick, the duty is the requested duty, not the kick duty.
+        for _ in range(50):
+            cmd = c.compute(target, dt=0.1)
+        assert cmd.left_duty == 10
+
+    def test_does_not_repeat_kick_while_already_running(self) -> None:
+        c = _kick_controller()
+        target = LinearAngular(linear_mps=0.1)
+        c.compute(target, dt=0.1)
+        c.compute(target, dt=0.1)
+        assert not c.kick_active
+        before = c.last_duties
+        for _ in range(10):
+            cmd = c.compute(target, dt=0.1)
+        assert cmd.left_duty < before[0]  # still ramping down, never re-kicked
+        assert cmd.left_duty == 10
+
+    def test_no_kick_while_stopping(self) -> None:
+        c = _kick_controller()
+        c.compute(LinearAngular(linear_mps=0.1), dt=0.1)
+        cmd = c.compute(LinearAngular(linear_mps=0.0), dt=0.1)
+        assert cmd.brake is True
+        assert (cmd.left_duty, cmd.right_duty) == (0, 0)
+        assert not c.kick_active
+
+    def test_stop_clears_kick_state(self) -> None:
+        c = _kick_controller()
+        c.compute(LinearAngular(linear_mps=0.1), dt=0.1)
+        assert c.kick_active
+        c.compute(LinearAngular(linear_mps=0.0), dt=0.1)  # brake
+        assert not c.kick_active
+
+    def test_reset_clears_kick_state(self) -> None:
+        c = _kick_controller()
+        c.compute(LinearAngular(linear_mps=0.1), dt=0.1)
+        c.reset()
+        assert not c.kick_active
+        assert c.last_duties == (0, 0)
+
+    def test_direction_change_restarts_kick(self) -> None:
+        c = _kick_controller()
+        c.compute(LinearAngular(linear_mps=0.1), dt=0.1)
+        c.compute(LinearAngular(linear_mps=0.1), dt=0.1)  # kick expired, duty 54
+        assert not c.kick_active
+        # Reversing direction must break stiction again.
+        cmd = c.compute(LinearAngular(linear_mps=-0.1), dt=0.1)
+        assert (cmd.left_duty, cmd.right_duty) == (-60, -60)
+        assert c.kick_active
+
+    def test_no_kick_when_request_already_clears_the_floor(self) -> None:
+        # 0.6 m/s -> 60 duty == threshold, already spins on its own.
+        c = _kick_controller()
+        cmd = c.compute(LinearAngular(linear_mps=0.6), dt=0.1)
+        assert (cmd.left_duty, cmd.right_duty) == (6, 6)  # plain ramp step
+        assert not c.kick_active
+
+    def test_kick_never_exceeds_max_duty(self) -> None:
+        c = DeterministicMotionController(
+            MotionLimits(max_duty=70, start_kick_duty=60), CalibrationConfig()
+        )
+        cmd = c.compute(LinearAngular(linear_mps=0.1), dt=0.1)
+        assert abs(cmd.left_duty) <= 70
+
+    def test_disabling_the_kick_restores_plain_ramp(self) -> None:
+        c = _kick_controller(start_kick_enabled=False)
+        cmd = c.compute(LinearAngular(linear_mps=0.1), dt=0.1)
+        assert (cmd.left_duty, cmd.right_duty) == (6, 6)
+        assert not c.kick_active

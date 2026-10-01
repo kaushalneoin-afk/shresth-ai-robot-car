@@ -2,15 +2,16 @@
 
 `build_controllers` is the ONLY place that wires application controllers to
 phase-0 services and backends. In dev/simulation it produces all-simulated
-controllers over a shared simulated ESP32. In hardware-test it refuses to
-construct anything real until devices are bench-verified (hardware phase),
-so a developer can never accidentally drive hardware from the wrong mode.
+controllers over a shared simulated ESP32. In hardware-test it builds real
+controllers over the single real ESP32 link created by the hardware factory;
+construction fails fast (never fabricates values) if the devices are missing.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from app.config.loader import resolve_state_dir
 from app.config.models import HardwareConfig, RobotConfig
@@ -78,7 +79,6 @@ class ControllerRegistry:
             self.motors,
             self.ultrasonic,
             self.battery,
-            self.camera,
             self.audio,
             self.display,
             self.esp32,
@@ -86,6 +86,8 @@ class ControllerRegistry:
             self.mission,
             self.ai,
         ]
+        if self.camera is not None:
+            self._controllers.append(self.camera)
         if self.vision is not None:
             self._controllers.append(self.vision)
 
@@ -169,6 +171,96 @@ def _simulated_esp32_and_motor(
     return esp32_controller, motor, _context
 
 
+def _real_controllers(
+    config: RobotConfig,
+    hardware: HardwareBundle,
+    bus: EventBus,
+    state_dir: Path,
+) -> ControllerRegistry:
+    """Composition root for hardware-test mode: real backends over the real link.
+
+    The ESP32 link is created once by the hardware factory and shared here by
+    the esp32 controller, the motor service (heartbeat + MOTOR frames), the
+    ultrasonic backend and the battery monitor. No raw frame path exists.
+    """
+    from app.hardware.real import require_hardware_host
+
+    require_hardware_host("real controllers")
+
+    from app.controllers.real import (
+        RealBatteryMonitorController,
+        RealEsp32Controller,
+        RealMotorController,
+        RealUltrasonicController,
+    )
+    from app.diagnostics.battery import BatteryHealth, BatterySample
+    from app.safety.controller import DeterministicMotionController
+    from app.safety.gate import SafetyGate
+    from app.safety.service import MotorService
+
+    if hardware.link is None:
+        raise HardwareUnavailableError(
+            "hardware-test mode requires HardwareBundle.link (built by the "
+            "hardware factory); the registry will not construct a second link."
+        )
+    link = hardware.link  # type: ignore[assignment]
+
+    gate = SafetyGate(config)
+    gate.arm()
+    service = MotorService(
+        DeterministicMotionController(config.motion, config.calibration),
+        gate,
+        link,
+    )
+
+    esp32 = RealEsp32Controller(link)
+
+    def _context() -> SafetyContext:
+        mv = hardware.battery.read_mv()
+        sample = BatterySample.classify(
+            mv, config.battery.low_voltage_mv, config.battery.critical_voltage_mv
+        )
+        scan = hardware.ultrasonic.scan()
+        return SafetyContext(
+            battery_ok=sample.health is BatteryHealth.OK and mv is not None,
+            heartbeat_ok=esp32.heartbeat_ok(),
+            front_clearance_cm=scan.front_clearance_cm(),
+            rear_clearance_cm=scan.rear_clearance_cm(),
+            motion_required=True,
+        )
+
+    motor = RealMotorController(config, service, context_provider=_context)
+    ultrasonic = RealUltrasonicController(hardware.ultrasonic)
+    battery = RealBatteryMonitorController(hardware.battery, config)
+    navigation = SimNavigationController(config, motor, ultrasonic)
+
+    from app.ai.intent import DEFAULT_INTENT_PROCESSOR
+    from app.ai.ollama_client import OllamaClient
+    from app.missions.memory import MissionMemory
+    from app.missions.planner import MissionPlanner
+
+    mission = SimMissionController(
+        MissionPlanner(), MissionMemory(state_dir / "missions.json")
+    )
+    ai = SimAIController(DEFAULT_INTENT_PROCESSOR, ollama=OllamaClient(timeout_s=5.0))
+
+    return ControllerRegistry(
+        motors=motor,
+        ultrasonic=ultrasonic,
+        battery=battery,
+        camera=None,
+        audio=SimAudioController(),
+        display=SimDisplayController(),
+        esp32=esp32,
+        navigation=navigation,
+        mission=mission,
+        ai=ai,
+        vision=None,
+        bus=bus,
+        simulated=False,
+    )
+
+
 def build_controllers(
     config: RobotConfig,
     hardware_config: HardwareConfig,
@@ -176,17 +268,14 @@ def build_controllers(
     bus: EventBus | None = None,
     state_dir=_DEFAULT_STATE_DIR,
 ) -> ControllerRegistry:
-    """Composition root. Simulated in dev/simulation; REFUSES real otherwise."""
+    """Composition root. Simulated in dev/simulation; real in hardware-test."""
     mode = RobotMode(config.mode)
     if mode.is_hardware:
-        from app.hardware.real import require_hardware_host
+        from app.hardware.real import check_device
 
-        require_hardware_host("real controllers")
-        raise HardwareUnavailableError(
-            "real controllers are scaffolding for the hardware-test phase; "
-            "construction is intentionally not implemented until the ESP32 "
-            "firmware is flashed and bench-verified (UNVERIFIED)."
-        )
+        check_device(hardware_config.controller.uart_port, "ESP32 serial link")
+        effective_bus = bus if bus is not None else EventBus()
+        return _real_controllers(config, hardware, effective_bus, Path(state_dir))
 
     effective_bus = bus if bus is not None else EventBus()
 
