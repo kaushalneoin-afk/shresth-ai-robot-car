@@ -18,6 +18,7 @@ import sys
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from typing import Any
 
 from app.config.environment import EnvironmentConfig, load_environment
 from app.config.loader import load_hardware_config, load_robot_config
@@ -43,6 +44,24 @@ from app.diagnostics.startup import StartupDiagnostics
 from app.safety.models import LinearAngular
 
 logger = get_logger("main")
+
+
+def _build_agent(runtime: RobotRuntime) -> Any:
+    """Construct the AI agent with real callbacks if enabled."""
+    try:
+        from app.ai.bridge import build_agent_for_runtime
+        from app.ai.conversation import ConversationLog
+        from app.config.loader import resolve_state_dir
+
+        config = runtime.config.llm
+        if not config.enabled:
+            return None
+
+        log = ConversationLog(resolve_state_dir() / "logs" / "conversation.jsonl")
+        return build_agent_for_runtime(runtime, log=log)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("failed to build AI agent: %s", exc)
+        return None
 
 
 class StartupFailed(RuntimeError):
@@ -115,6 +134,7 @@ class RobotRuntime:
         self._tick_count = 0
         self.startup_report = None
         self.startup_ok = False
+        self.agent = None
 
     # -- lifecycle -------------------------------------------------------- #
 
@@ -145,6 +165,14 @@ class RobotRuntime:
         self._started = True
         logger.info("robot READY (mode=%s simulated=%s)",
                     self.mode.value, self.hardware.simulated)
+
+        # Construct the AI agent if enabled in config
+        self.agent = _build_agent(self)
+        if self.agent is not None:
+            logger.info("AI agent enabled (model=%s)", self.config.llm.model)
+        else:
+            logger.info("AI agent disabled or unavailable")
+
         return self
 
     def _boot_reason(self) -> str:
@@ -159,6 +187,13 @@ class RobotRuntime:
         try:
             self.watchdogs.disarm_all()
         finally:
+            # Shutdown AI agent first (it may have pending tool calls)
+            if self.agent is not None:
+                try:
+                    self.agent = None
+                    logger.info("AI agent stopped")
+                except Exception:  # noqa: BLE001
+                    logger.exception("AI agent shutdown failed")
             self.registry.safe_shutdown()
             try:
                 self.state.enter_shutdown(reason)

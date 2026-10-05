@@ -16,6 +16,10 @@ namespace pie {
 constexpr u16 SONAR_MAX_RANGE_CM = 400;
 constexpr u32 SONAR_MAX_WAIT_US = 30000;  // ~400 cm round trip + margin
 constexpr u32 SONAR_SETTLE_MS = 20;       // min gap between triggers
+// Note SONAR_MAX_RANGE_CM is enforced in ArduinoHal::measureSonarOnce, not by
+// the scheduler. SONAR_MAX_WAIT_US corresponds to ~517 cm of flight time, so
+// an out-of-range echo is representable and must be rejected at the source or
+// it will be reported to the Pi as a valid distance.
 
 struct SonarSnapshot {
     i16 distance[FW_SONAR_COUNT];
@@ -28,6 +32,12 @@ public:
 
     // Advance the scheduler: when idle and the settle window has passed,
     // take ONE measurement on the next sensor (blocking up to ~30 ms).
+    //
+    // Invariant: tick() performs EXACTLY ONE blocking read. Never loop retries
+    // here -- SONAR_MAX_RETRIES * SONAR_MAX_WAIT_US in a single call starves
+    // RobotBrain::drainUart() and the Pi then blocks forever waiting for a
+    // reply. Range and no-echo rejection belong in the HAL (see
+    // ArduinoHal::measureSonarOnce).
     void tick(u32 now);
 
     i16 latest(u8 index) const {

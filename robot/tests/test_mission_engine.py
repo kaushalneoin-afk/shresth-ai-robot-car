@@ -4,7 +4,6 @@ from __future__ import annotations
 from pathlib import Path
 
 from app.missions.engine import (
-    MissionDefinition,
     MissionEngine,
     MissionState,
     MissionType,

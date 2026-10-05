@@ -13,11 +13,12 @@ from __future__ import annotations
 import enum
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
-from typing import Any, Callable
+from typing import Any
 
 from app.missions.memory import MissionMemory
-from app.missions.planner import MissionPlan, MissionPlanner, UnsupportedMissionError
+from app.missions.planner import MissionPlan, MissionPlanner
 
 
 class MissionState(enum.Enum):

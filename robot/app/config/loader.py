@@ -71,10 +71,48 @@ def load_robot_config(path: str | os.PathLike | None = None) -> RobotConfig:
     config_path = _locate("robot.default.yaml", path)
     data = _parse_yaml(config_path)
     _enforce_mode(data, default_mode="dev")
+    _apply_llm_env_overrides(data)
     try:
         return RobotConfig.model_validate(data)
     except ValidationError as exc:
         raise ValueError(f"invalid robot config {config_path}: {exc}") from exc
+
+
+def _apply_llm_env_overrides(data: dict) -> dict:
+    """Env overrides for the LLM section (Phase 6).
+
+    Needed because the Ollama endpoint differs per host: the dev machine may
+    have Ollama on Windows, the Pi serves it on 11434, and a bench may want a
+    different model or a much shorter timeout. Env keeps configs single-source
+    (same pattern as PIEBOT_UART_PORT).
+    """
+    if os.environ.get("PIEBOT_LLM_ENABLED"):
+        enabled = os.environ["PIEBOT_LLM_ENABLED"].strip().lower()
+        if enabled in {"0", "false", "no", "off"}:
+            data.setdefault("llm", {})["enabled"] = False
+        elif enabled in {"1", "true", "yes", "on"}:
+            data.setdefault("llm", {})["enabled"] = True
+
+    for env_key, field_name in (
+        ("PIEBOT_LLM_BASE_URL", "base_url"),
+        ("PIEBOT_LLM_MODEL", "model"),
+        ("PIEBOT_LLM_VISION_MODEL", "vision_model"),
+    ):
+        value = os.environ.get(env_key)
+        if value:
+            data.setdefault("llm", {})[field_name] = value
+
+    for env_key, field_name in (
+        ("PIEBOT_LLM_TIMEOUT_S", "request_timeout_s"),
+        ("PIEBOT_LLM_TOTAL_TIMEOUT_S", "total_timeout_s"),
+    ):
+        raw = os.environ.get(env_key)
+        if raw:
+            try:
+                data.setdefault("llm", {})[field_name] = float(raw)
+            except ValueError as exc:
+                raise ValueError(f"{env_key} must be a number, got {raw!r}") from exc
+    return data
 
 
 def load_hardware_config(path: str | os.PathLike | None = None) -> HardwareConfig:

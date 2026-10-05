@@ -6,7 +6,6 @@ UI, logging, documentation, and system interfaces.
 
 from __future__ import annotations
 
-
 ROBOT_NAME = "SHRESTH AI"
 ROBOT_BRAND = "SHRESTH AI"
 ROBOT_TAGLINE = "AI-powered by NKSTECH"

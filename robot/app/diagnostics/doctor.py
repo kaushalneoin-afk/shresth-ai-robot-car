@@ -4,17 +4,15 @@ Runs full system inspection and reports PASS/WARNING/FAIL. Never hides failures.
 """
 from __future__ import annotations
 
-import os
 import platform
-import psutil
 import sys
 import time
 from dataclasses import dataclass, field
 from typing import Any
 
+import psutil
+
 from app.config.loader import load_hardware_config, load_robot_config
-from app.core.modes import resolve_mode
-from app.diagnostics.health_monitor import HealthMonitor
 
 
 @dataclass

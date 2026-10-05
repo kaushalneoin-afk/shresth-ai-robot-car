@@ -110,7 +110,22 @@ i16 ArduinoHal::measureSonarOnce(u8 index, u32 max_wait_us) {
         return SONAR_TIMEOUT;
     }
     // Speed of sound ~343 m/s: cm = us / 58.
-    return static_cast<i16>((us + 29) / 58);
+    const i16 cm = static_cast<i16>((us + 29) / 58);
+    // Enforce the module's usable range HERE, at the single measurement choke
+    // point. SONAR_MAX_WAIT_US spans ~517 cm of flight time, so a stray late
+    // echo is physically representable; without this check a 439 cm reading was
+    // published as a valid distance and fed straight into navigation.
+    //
+    // Rejecting here (rather than retrying in the scheduler) is deliberate:
+    // this adds NO extra blocking reads, so it cannot starve the main loop or
+    // delay a UART reply. The trade-off is that a glitched channel stays
+    // invalid for that one sample instead of being retried -- the existing
+    // fail-closed rule already handles that safely, and a fresh reading
+    // arrives on the next sensor slot.
+    if (cm < 0 || cm > static_cast<i16>(SONAR_MAX_RANGE_CM)) {
+        return SONAR_TIMEOUT;
+    }
+    return cm;
 }
 
 bool ArduinoHal::readEstopButtonPressed() {

@@ -62,8 +62,13 @@ public:
     // --- sonar ---------------------------------------------------------- //
     std::vector<i16> sonar_vals = {100, 100, 100, 100};
     int sonar_calls = 0;
+    // Blocking reads issued by the most recent loop() turn. Guards the
+    // invariant that tick() takes exactly ONE read: a retry loop inside the
+    // scheduler starves drainUart() and hangs the Pi waiting for a reply.
+    int sonar_calls_per_read = 0;
     i16 measureSonarOnce(u8 index, u32) override {
         ++sonar_calls;
+        ++sonar_calls_per_read;
         if (index >= sonar_vals.size()) {
             return pie::SONAR_TIMEOUT;
         }

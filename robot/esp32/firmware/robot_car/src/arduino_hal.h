@@ -5,6 +5,7 @@
 #pragma once
 
 #include "hal.h"
+#include "sonar.h"  // SONAR_TIMEOUT, SONAR_MAX_RANGE_CM
 
 #include "../config/wiring.h"
 

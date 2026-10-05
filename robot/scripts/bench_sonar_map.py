@@ -46,6 +46,21 @@ def _parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def _pump(runtime: RobotRuntime, seconds: float, tick_s: float = 0.05) -> None:
+    """Run `seconds` worth of scheduler ticks at the real cadence.
+
+    The heartbeat watchdog is wall-clock based, so it must be fed at the rate
+    the production scheduler would feed it, not once per scan cycle.
+    """
+    deadline = time.monotonic() + seconds
+    while True:
+        runtime.tick(tick_s)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(tick_s, remaining))
+
+
 def main() -> int:
     args = _parse_args()
     runtime = RobotRuntime(mode=RobotMode("hardware-test"))
@@ -86,8 +101,13 @@ def main() -> int:
         )
         states[state.value] = states.get(state.value, 0) + 1
         reasons[reason] = reasons.get(reason, 0) + 1
-        runtime.tick(0.05)
-        time.sleep(args.period_s)
+        # Keep the heartbeat fed across the whole period, at the scheduler
+        # cadence. One tick per cycle was NOT enough: main.tick() only sends a
+        # heartbeat every `heartbeat_interval_s / tick_s` ticks, so a 0.5 s
+        # period fed it every ~5 s and starved the 2.0 s esp32-heartbeat
+        # watchdog (it fired at ~cycle 5). That was a harness artifact, not a
+        # Pi/ESP32 link fault.
+        _pump(runtime, args.period_s)
 
     print("STATE_COUNTS", states)
     print("REASON_COUNTS", reasons)

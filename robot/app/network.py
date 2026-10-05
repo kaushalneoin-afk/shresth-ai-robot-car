@@ -5,10 +5,9 @@ verification, and ensures passwords never go to logs, files, or Ollama.
 """
 from __future__ import annotations
 
-import os
 import subprocess
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 

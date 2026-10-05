@@ -5,17 +5,16 @@ Provides a single interface to the complete robot system with safe boot sequence
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
-from typing import Any, Optional
+from dataclasses import dataclass
+from typing import Any
 
 from app.core.modes import RobotMode
-from app.core.persistence import RobotStateStore
 from app.diagnostics.doctor import Doctor
 from app.main import RobotRuntime
 from app.memory import RobotMemory
 from app.missions.engine import MissionEngine
-from app.network import NetworkManager
 from app.navigation.knowledge import NavigationKnowledge
+from app.network import NetworkManager
 from app.voice import VoiceOrchestrator, create_mock_orchestrator
 
 logger = logging.getLogger("robot.service")
@@ -26,17 +25,17 @@ class RobotService:
     """Unified robot service integrating all completed subsystems."""
 
     mode: RobotMode | None = None
-    runtime: Optional[RobotRuntime] = None
-    memory: Optional[RobotMemory] = None
-    nav_knowledge: Optional[NavigationKnowledge] = None
-    mission_engine: Optional[MissionEngine] = None
-    network: Optional[NetworkManager] = None
-    voice: Optional[VoiceOrchestrator] = None
-    doctor: Optional[Doctor] = None
+    runtime: RobotRuntime | None = None
+    memory: RobotMemory | None = None
+    nav_knowledge: NavigationKnowledge | None = None
+    mission_engine: MissionEngine | None = None
+    network: NetworkManager | None = None
+    voice: VoiceOrchestrator | None = None
+    doctor: Doctor | None = None
     _started: bool = False
     _ready: bool = False
 
-    def start(self) -> "RobotService":
+    def start(self) -> RobotService:
         """Boot the robot into a safe state. Never auto-moves motors."""
         if self._started:
             return self
@@ -47,7 +46,6 @@ class RobotService:
         self.runtime.start()
 
         logger.info("2. Initializing memory...")
-        import os
         from app.config.loader import resolve_state_dir
 
         state_dir = resolve_state_dir()

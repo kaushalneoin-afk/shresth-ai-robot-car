@@ -7,7 +7,6 @@ Displays: SHRESTH AI / AI-powered by NKSTECH with progressive status indicators.
 from __future__ import annotations
 
 import logging
-import time
 from dataclasses import dataclass
 from typing import Any
 

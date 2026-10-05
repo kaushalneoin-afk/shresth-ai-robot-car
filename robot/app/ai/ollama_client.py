@@ -73,6 +73,65 @@ class OllamaClient:
     def list_installed_models(self) -> list[str]:
         return self.list_models()
 
+    def has_model(self, model: str) -> bool:
+        """True when `model` (or its `:latest` alias) is already pulled.
+
+        Used by the agent to distinguish "Ollama is down" from "Ollama is up but
+        the model was never pulled" - the two need different operator messages.
+        """
+        wanted = model.split(":", 1)[0]
+        for name in self.list_models():
+            if name == model or name.split(":", 1)[0] == wanted:
+                return True
+        return False
+
+    def generate_json(
+        self,
+        prompt: str,
+        model: str = "",
+        system: str | None = None,
+        images_b64: list[str] | None = None,
+        options: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """Ask for a JSON object and parse it.
+
+        Ollama's `format: "json"` constrains decoding to valid JSON, which stops
+        the model wrapping its answer in prose or a fenced block. Returns None
+        when the reply is not valid JSON so the caller can fall back rather than
+        crashing on a malformed completion.
+
+        `images_b64` feeds a vision-language model (qwen2.5vl) a single frame.
+        """
+        payload: dict[str, Any] = {
+            "model": model,
+            "prompt": prompt,
+            "stream": False,
+            "format": "json",
+        }
+        if system:
+            payload["system"] = system
+        if options:
+            payload["options"] = options
+        if images_b64:
+            payload["images"] = images_b64
+        data = self._request("/api/generate", payload)
+        raw = data.get("response", "")
+        if not raw:
+            return None
+        try:
+            return json.loads(raw)
+        except (json.JSONDecodeError, TypeError):
+            # Some builds ignore `format` and answer with a fenced block.
+            text = raw.strip()
+            if text.startswith("```"):
+                text = text.strip("`")
+                if text.lower().startswith("json"):
+                    text = text[4:]
+            try:
+                return json.loads(text.strip())
+            except (json.JSONDecodeError, TypeError):
+                return None
+
 
 def ollama_available(url: str = "http://localhost:11434", timeout_s: float = 5.0) -> bool:
     return OllamaClient(url, timeout_s).ping() is not None

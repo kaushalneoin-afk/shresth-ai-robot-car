@@ -196,6 +196,69 @@ static void primeSonars(MockHal& hal, pie::RobotBrain& brain) {
     }
 }
 
+// Guards the invariant that SonarManager::tick() performs EXACTLY ONE blocking
+// read. This is not theoretical: a previous revision retried inside tick(), so
+// a dead sensor blocked the main loop for 3 x 30 ms per slot, RobotBrain's
+// drainUart() stopped being serviced, and the Pi blocked forever in scan()
+// waiting for a SONAR_RESP that never came. That firmware was flashed and had
+// to be rolled back.
+static void testSonarSchedulerNeverBlocksLoop() {
+    MockHal hal;
+    pie::RobotBrain brain(hal);
+    brain.setup();
+
+    // All sensors dead: the worst case for any blocking regression.
+    hal.sonar_vals = {pie::SONAR_TIMEOUT, pie::SONAR_TIMEOUT, pie::SONAR_TIMEOUT,
+                      pie::SONAR_TIMEOUT};
+
+    for (int i = 0; i < 200; ++i) {
+        hal.advance(25);
+        hal.sonar_calls_per_read = 0;
+        runLoop(hal, brain);
+        if (hal.sonar_calls_per_read > 1) {
+            break;
+        }
+    }
+    CHECK(hal.sonar_calls_per_read <= 1);
+
+    // The scheduler must keep advancing: one read per settle slot, so 200
+    // settle-spaced turns means ~200 reads. A blocked scheduler reads far less.
+    CHECK(hal.sonar_calls >= 180);
+
+    // Fail-closed behaviour is unchanged: all-dead sensors keep the fault.
+    CHECK(brain.sonarFaultActive());
+}
+
+// The HAL must reject an out-of-range echo rather than reporting it as a valid
+// distance. SONAR_MAX_WAIT_US spans ~517 cm, so a 439 cm reading is physically
+// representable and was previously published to the Pi as truth.
+static void testSonarRangeRejection() {
+    // Model the real HAL conversion: cm = us / 58, then reject out of range.
+    auto convert = [](unsigned long us) -> i16 {
+        if (us == 0) {
+            return pie::SONAR_TIMEOUT;
+        }
+        const i16 cm = static_cast<i16>((us + 29) / 58);
+        if (cm < 0 || cm > static_cast<i16>(pie::SONAR_MAX_RANGE_CM)) {
+            return pie::SONAR_TIMEOUT;
+        }
+        return cm;
+    };
+
+    // A real 439 cm reading (25.5 ms echo) is inside the 30 ms wait window.
+    CHECK(439 * 58 == 25462);
+    CHECK(25462 < pie::SONAR_MAX_WAIT_US);
+    CHECK(convert(25462) == pie::SONAR_TIMEOUT);  // rejected, not trusted
+
+    // In-range readings still pass through unchanged.
+    CHECK(convert(30 * 58) == 30);
+    CHECK(convert(400 * 58) == pie::SONAR_MAX_RANGE_CM);
+    // The boundary is inclusive at 400 cm, rejected just past it.
+    CHECK(convert(401 * 58) == pie::SONAR_TIMEOUT);
+    // No echo is still a timeout.
+    CHECK(convert(0) == pie::SONAR_TIMEOUT);
+}
+
 static void testBrain() {
     MockHal hal;
     pie::RobotBrain brain(hal);
@@ -452,6 +515,8 @@ int main() {
     testMotorClamp();
     testBrain();
     testSonarFailClosed();
+    testSonarSchedulerNeverBlocksLoop();
+    testSonarRangeRejection();
     testDiagAndTelemetry();
 
     // Python cross-check stream: "ENC <type> <seq> <hex>". The pytest wrapper
