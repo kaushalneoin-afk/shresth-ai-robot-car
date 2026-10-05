@@ -4,7 +4,9 @@
 
 mode: dev
 platform: pi4
-robot_name: piebot
+robot_name: SHRESTH AI
+vendor: NKSTECH
+brand_tagline: "AI-powered by NKSTECH"
 
 logging:
   level: INFO
@@ -151,3 +153,46 @@ navigation:
   sensor_max_age_s: 1.0
   scan_interval_s: 0.15
   route_idle_ms: 50
+# Local LLM agent (Phase 6). ADVISORY ONLY.
+#
+# The agent reads robot state, explains it, and REQUESTS missions/navigation. It
+# cannot produce a motor duty value, cannot arm/disarm the safety gate, cannot
+# clear an E-stop latch, and has no E-stop tool of its own. Every movement it
+# asks for is turned into a UserIntent and executed by the existing chain
+# (MissionPlanner -> NavigationEngine -> MotorService -> SafetyGate -> ESP32),
+# which can still refuse it.
+#
+# `enabled: false` by default: the robot must be fully usable with no LLM at
+# all. That is the fallback, not an edge case.
+llm:
+  enabled: false
+  base_url: "http://localhost:11434"
+
+  # qwen2.5vl:3b is a single vision+text model, chosen for the Pi 4 (3.8 GB RAM,
+  # ~2.8 GB free). One resident model instead of a text+vision pair that would
+  # thrash and swap. Pulled on the Pi with: ollama pull qwen2.5vl:3b
+  model: "qwen2.5vl:3b"
+  vision_model: ""              # blank = reuse `model`
+
+  # A Pi 4 running a 3B VLM needs seconds per reply. Anything slower is not
+  # useful for a conversational robot, so a slow model degrades rather than
+  # stalling the runtime tick loop.
+  request_timeout_s: 20.0
+  total_timeout_s: 30.0
+  availability_timeout_s: 3.0
+  max_tool_rounds: 4
+
+  # Bounded history and a capped on-disk log. Secrets are redacted by key name
+  # and no camera frames or images are ever written.
+  history_turns: 8
+  max_log_bytes: 2000000
+  log_conversations: true
+
+  # `analyze_scene` runs a VLM pass over one frame. Slow on a Pi 4, so opt-in.
+  vision_enabled: false
+  vision_timeout_s: 60.0
+
+  # "degraded" = when Ollama is missing/slow/erroring, the deterministic
+  # rule-based path (app.ai.intent) still answers and the robot stays usable.
+  fallback: "degraded"
+  pause_optional_work_while_busy: true

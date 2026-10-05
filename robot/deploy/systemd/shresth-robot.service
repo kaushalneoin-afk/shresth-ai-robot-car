@@ -1,0 +1,19 @@
+[Unit]
+Description=SHRESTH AI Robot Main Service
+After=network.target shresth-boot.service
+Requires=shresth-boot.service
+
+[Service]
+Type=simple
+User=krptech
+WorkingDirectory=/home/krptech/piebot
+Environment=PYTHONPATH=/home/krptech/piebot
+Environment=ROBOT_MODE=dev
+ExecStart=/usr/bin/python3 -m app.main
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

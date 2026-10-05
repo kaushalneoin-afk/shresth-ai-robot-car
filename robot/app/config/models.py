@@ -234,6 +234,61 @@ class VisionConfig(BaseModel):
     ground_camera: CameraRoleConfig = Field(default_factory=CameraRoleConfig)
 
 
+class LlmConfig(BaseModel):
+    """Local LLM tunables (app.ai.agent, Phase 6).
+
+    The agent is ADVISORY. It reads robot state, explains it, and *requests*
+    missions/navigation; every movement it asks for is turned into a
+    `UserIntent` and executed by the existing deterministic chain
+    (MissionPlanner -> NavigationEngine -> MotorService -> SafetyGate -> ESP32).
+    The agent never produces a motor duty value, never touches GPIO, and never
+    encodes a frame. It cannot request an E-stop either: stopping is a
+    deterministic, LLM-independent path (see `stop_is_always_available`).
+
+    Every field is local-only. `base_url` points at the on-Pi Ollama server; no
+    cloud model is contacted. When Ollama is absent or slow, `enabled: false`
+    plus `fallback` keeps the robot fully usable for manual/bench/safety work,
+    which is why the whole subsystem is optional.
+    """
+
+    enabled: bool = False
+    base_url: str = "http://localhost:11434"
+    # qwen2.5vl:3b is the single vision+text model chosen for the Pi 4
+    # (3.8 GB RAM): one resident model instead of a text+vision pair that
+    # would thrash. It serves BOTH /api/generate and /api/generate with images.
+    model: str = "qwen2.5vl:3b"
+    vision_model: str = ""  # blank = use `model` (single-model setup)
+
+    # Timeouts are deliberately tight. A Pi 4 running a 3B VLM needs seconds
+    # per reply; anything slower is not useful for a conversational robot and
+    # must not hold up the runtime tick loop.
+    request_timeout_s: float = 20.0
+    total_timeout_s: float = 30.0  # whole turn incl. any tool round trips
+    availability_timeout_s: float = 3.0  # /api/version probe on startup
+    max_tool_rounds: int = 4  # tool-call loop bound
+
+    # Conversation memory. `history_turns` bounds what is replayed to the model
+    # (cost + context growth); `max_log_bytes` bounds the on-disk log.
+    history_turns: int = 8
+    max_log_bytes: int = 2_000_000
+    # Redaction: no camera frames, no raw images, no credentials ever reach the
+    # log. See app.ai.conversation.
+    log_conversations: bool = True
+
+    # Vision tool. `analyze_scene` runs a VLM pass over a single camera frame;
+    # on a Pi 4 this is slow, so it is opt-in and bounded.
+    vision_enabled: bool = False
+    vision_timeout_s: float = 60.0
+
+    # Fallback behaviour when the model is missing/slow/erroring. "degraded"
+    # keeps the deterministic text path (app.ai.intent) fully available, which
+    # is what makes the robot usable with no LLM at all.
+    fallback: Literal["degraded", "disabled"] = "degraded"
+    # True while the agent is answering -> non-mission subsystems may pause
+    # optional work. It does NOT stop the safety chain or the watchdog.
+    pause_optional_work_while_busy: bool = True
+
+
 class NavigationConfig(BaseModel):
     """Autonomous navigation tunables (app.navigation).
 
@@ -265,7 +320,9 @@ class RobotConfig(BaseModel):
 
     mode: Literal["dev", "simulation", "hardware-test"] = "dev"
     platform: str = "pi4"
-    robot_name: str = "piebot"
+    robot_name: str = "SHRESTH AI"
+    vendor: str = "NKSTECH"
+    brand_tagline: str = "AI-powered by NKSTECH"
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
     motion: MotionLimits = Field(default_factory=MotionLimits)
     calibration: CalibrationConfig = Field(default_factory=CalibrationConfig)
@@ -276,6 +333,7 @@ class RobotConfig(BaseModel):
     health: HealthConfig = Field(default_factory=HealthConfig)
     vision: VisionConfig = Field(default_factory=VisionConfig)
     navigation: NavigationConfig = Field(default_factory=NavigationConfig)
+    llm: LlmConfig = Field(default_factory=LlmConfig)
 
 
 # --------------------------------------------------------------------------- #

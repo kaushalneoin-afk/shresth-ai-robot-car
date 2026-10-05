@@ -1,0 +1,14 @@
+[Unit]
+Description=SHRESTH AI Robot Boot Manager
+After=network.target
+
+[Service]
+Type=oneshot
+User=krptech
+WorkingDirectory=/home/krptech/piebot
+Environment=PYTHONPATH=/home/krptech/piebot
+ExecStart=/usr/bin/python3 -m app.boot_manager
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
