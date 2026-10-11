@@ -1,0 +1,22 @@
+[Unit]
+Description=SHRESTH AI Kiosk (graphical)
+After=network.target systemd-user-sessions.service plymouth-quit-wait.service getty@tty1.service
+Wants=graphical.target
+PartOf=graphical.target
+
+[Service]
+Type=simple
+User=krptech
+Environment=DISPLAY=:0
+Environment=WAYLAND_DISPLAY=wayland-0
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+Environment=HOME=/home/krptech
+WorkingDirectory=/home/krptech/piebot
+ExecStartPre=/bin/sleep 2
+ExecStart=/home/krptech/piebot/scripts/shresth-kiosk.sh
+Restart=on-failure
+RestartSec=3
+TTYPath=/dev/tty1
+
+[Install]
+WantedBy=graphical.target
