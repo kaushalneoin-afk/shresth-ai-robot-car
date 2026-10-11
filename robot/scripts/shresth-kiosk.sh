@@ -7,4 +7,4 @@ cd /home/krptech/piebot
 if [ -d venv ]; then
   source venv/bin/activate
 fi
-python3 -m app.boot_manager 2>&1 | tee /tmp/shresth-boot.log
+python3 /home/krptech/piebot/scripts/shresth-start-full.py 2>&1 | tee /tmp/shresth-boot.log
