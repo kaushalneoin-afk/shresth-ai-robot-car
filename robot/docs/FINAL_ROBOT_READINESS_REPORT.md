@@ -1,5 +1,12 @@
 # FINAL ROBOT READINESS REPORT - SHRESTH AI
 
+> **SUPERSEDED — do not trust the claims below.** This report was written
+> without hardware access: it asserts readiness from unit tests and describes
+> the graphical boot as absent/unfinished. On 2026-10-12 the robot was driven
+> on real hardware and every subsystem was re-measured. See
+> `ACCEPTANCE_REPORT_2026-10-12.md` for the verdicts backed by bench evidence,
+> and `HARDWARE_BASELINE.md` for the underlying measurements.
+
 **Report Generated:** 2025-10-05  
 **Project:** SHRESTH AI (AI-powered by NKSTECH)  
 **Repository:** piebot  
