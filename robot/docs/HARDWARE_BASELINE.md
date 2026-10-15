@@ -2609,3 +2609,78 @@ audibility by ear at the 3.5 mm jack (the levels prove the microphone heard the
 speaker, not that a person can hear it), the full service start-to-answer path
 (ESP32 still absent), a spoken question routed to a camera look, and real battery
 or sonar telemetry.
+
+
+---
+
+## Session 2026-10-16 00:30 - 00:55 - the board reset itself, and could not say why
+
+The Pi stopped answering SSH and ping at the end of the measurement session and
+came back with `up 1 min`. `/tmp/*.log` and `/tmp/realframe.jpg` were gone, which
+rules out a network blip: the board rebooted.
+
+**The reboot is unexplainable from the box's own records, and that is the finding.**
+journald ran with the distro default `Storage=auto` while `/var/log/journal` did
+not exist, so the entire journal lived in `/run/log/journal` and died with the
+boot. `ls /var/log/journal` returned nothing, rsyslog is not installed (no
+`/var/log/syslog`), `sudo ls /sys/fs/pstore` was empty, and `wtmp` carries no
+clean-shutdown marker. The only live clue is the distro drop-in
+`/usr/lib/systemd/system.conf.d/40-rpi-enable-watchdog.conf` with
+`RuntimeWatchdogSec=1m` (`systemctl show -p RuntimeWatchdogUSec` confirms `1min`),
+so a 60-second stall resets the board and leaves no message - after the fact that
+is indistinguishable from a power interruption. The last thing the board had run
+was several minutes of Moondream prefill at 84-85.7 C, 100 % CPU and roughly
+886 MB free, so a stall is plausible; it is not proof and it is recorded as
+unproven.
+
+Secondary observation for anyone reading timestamps after a boot: this board has
+no RTC (`timedatectl`: `RTC time: n/a`) and no fake-hwclock, so the clock starts
+behind and NTP steps it forward about two minutes later. Journal lines from the
+first minutes after boot are up to ~3 min early relative to real time.
+
+### Fix shipped: the journal must outlive the reset it has to explain
+
+Installed `/etc/systemd/journald.conf.d/60-piebot-persistent-journal.conf`
+(`Storage=persistent`, `SystemMaxUse=64M`), created `/var/log/journal` through
+`systemd-tmpfiles --create`, restarted `systemd-journald` and flushed. Verified on
+the running board, not inferred: `journalctl --header` reports
+`File path: /var/log/journal/a5cb675a.../system.journal`, `State: ONLINE`, and
+`journalctl --disk-usage` reads `16M` against the `64M` cap. The same file is in
+the repo at `deploy/journald/60-piebot-persistent-journal.conf` with
+md5 `9272fb0aa97c9ca45435cf00ac61e04f` matching both the deployed copy and the
+repo copy, and `APPLY_PI.md` now installs it, so the next SD card does not lose
+the diagnosis again. The cap is deliberate: an unbounded journal on a microSD card
+would trade a diagnosable reboot for an unbootable robot.
+
+Dev host suites after this change, both actually run: `ruff check app scripts
+tests` -> All checks passed, `pytest -q` -> `915 passed, 9 skipped`.
+
+`tests/test_deploy_units.py` gained
+`test_the_journal_outlives_the_reboot_it_has_to_explain` (a shipped journald
+drop-in must set `Storage=persistent` and bound `SystemMaxUse` to at most 512M),
+and the runbook test now requires the journald artifact to be installed.
+
+### Device left in this state (all read from the running board)
+
+`ollama ps` -> `qwen2.5:0.5b-instruct`, 484 MB, 100 % CPU, retained 59 minutes
+(re-warmed by hand after the reboot, because `keep_alive` did not survive it);
+Moondream not loaded. `shresth-kiosk.service` active, `shresth-robot.service`
+activating and failing only on `HardwareUnavailableError: ESP32 serial link:
+device '/dev/esp32' not present` raised at `app/hardware/factory.py:96` - the
+hardware factory refusing without the board, as designed. temp 70.6 C,
+`vcgencmd get_throttled` -> `0x0` (the bits latched since the previous boot
+cleared with the reset), MemAvailable 3295 MB, NTP synced. Deployed config
+confirmed on the Pi: `mic_silence_rms: 1200.0`, `mic_tail_silence_s: 0.7`,
+`model: qwen2.5:0.5b-instruct`, `vision_model: moondream`,
+`vision_timeout_s: 480.0`; the three `*.bak-20261016*` backups are still on the
+device.
+
+**Still open, and a bench decision rather than an edit:** active cooling or
+pulling `arm_boost`/`arm_freq=1800` back toward the rated 1500 MHz, and whether
+the watchdog reset is worth re-testing deliberately once the journal can capture
+it.
+
+**NOT verified:** the cause of the 00:40 reset (no evidence survived it), a
+reboot-then-read test of the new persistent journal (that needs the board
+restarted, which is the owner's call), and anything at all about the physical
+robot while it was offline.

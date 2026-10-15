@@ -19,6 +19,7 @@ from pathlib import Path
 
 UNIT_DIR = Path(__file__).resolve().parents[1] / "deploy" / "systemd"
 UDEV_DIR = UNIT_DIR.parent / "udev"
+JOURNALD_DIR = UNIT_DIR.parent / "journald"
 LEGACY_UNIT_DIR = Path(__file__).resolve().parents[1] / "systemd"
 DROPIN_DIR = UNIT_DIR / "shresth-robot.service.d"
 RUNBOOK = Path(__file__).resolve().parents[1] / "APPLY_PI.md"
@@ -219,6 +220,38 @@ def test_the_operator_runbook_installs_every_boot_artifact() -> None:
     encoding = "utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8"
     text = RUNBOOK.read_text(encoding=encoding)
     required = ["99-shresth-esp32.rules", "shresth-robot.service.d",
-                "udevadm control --reload-rules", "systemctl daemon-reload"]
+                "udevadm control --reload-rules", "systemctl daemon-reload",
+                "60-piebot-persistent-journal.conf", "Storage=persistent"]
     missing = [item for item in required if item not in text]
     assert not missing, f"APPLY_PI.md never installs: {missing}"
+
+
+def test_the_journal_outlives_the_reboot_it_has_to_explain() -> None:
+    """A board that resets itself has to be able to say why it did.
+
+    The Pi hardware watchdog is enabled distro-wide at
+    `RuntimeWatchdogSec=1m`, so a stall reboots the board with no message. On
+    2026-10-16 that happened at 00:40 and journald was still on its `Storage=auto`
+    default with no /var/log/journal: the whole previous boot lived in
+    /run/log/journal and was gone with it, and rsyslog is not installed either, so
+    the reset left nothing to read. `SystemMaxUse` is the counterweight - this is a
+    microSD card, and an unbounded journal trades a diagnosable reboot for an
+    unbootable robot.
+    """
+    assert JOURNALD_DIR.is_dir(), f"missing {JOURNALD_DIR}"
+    dropins = sorted(JOURNALD_DIR.glob("*.conf"))
+    assert dropins, f"{JOURNALD_DIR} ships nothing, so persistence is not deployable"
+    for dropin in dropins:
+        text = dropin.read_text(encoding="utf-8")
+        assert re.search(r"^Storage=persistent$", text, re.MULTILINE), (
+            f"{dropin.name} does not set Storage=persistent"
+        )
+        limit = re.search(r"^SystemMaxUse=(\d+)([KMGT]?)$", text, re.MULTILINE)
+        assert limit, f"{dropin.name} leaves the journal size unbounded"
+        megabytes = int(limit.group(1)) * {"": 1 / (1024 * 1024), "K": 1 / 1024,
+                                          "M": 1, "G": 1024}[limit.group(2)]
+        assert 0 < megabytes <= 512, (
+            f"{dropin.name} caps the journal at {megabytes:.0f}M, which is too much "
+            "for the boot card"
+        )
+
