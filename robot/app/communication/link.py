@@ -12,6 +12,8 @@
 from __future__ import annotations
 
 import logging
+import threading
+import time
 from abc import ABC, abstractmethod
 
 from app.communication.protocol import (
@@ -69,6 +71,14 @@ class LinkBase(ABC):
     def is_open(self) -> bool:
         raise NotImplementedError
 
+    def wait_ready(self, timeout_s: float = 5.0) -> None:
+        """Called after `open`; blocks until the peer actually answers.
+
+        In-memory transports are live the instant they open, so the default is
+        a no-op. Only a real serial link has to wait it out.
+        """
+        return None
+
 
 class LoopbackLink(LinkBase):
     """In-memory transport: write appends to `outbox`, read pops `inbox`."""
@@ -122,12 +132,19 @@ class SerialLink(LinkBase):
         except ImportError as exc:
             raise LinkError("pyserial not installed; cannot open serial link") from exc
         try:
-            self._serial = serial.Serial(self.port, self.baudrate, timeout=self.rx_timeout_s)
-            # Leave the modem lines deasserted. On the ESP32-S3 USB-Serial/JTAG
-            # the host DTR/RTS double as the chip straps; leaving them low after
-            # open avoids a spur-of-the-moment reset of a healthy firmware.
+            # Configure the modem lines BEFORE opening, not after. The
+            # constructor form opens the port immediately, and the kernel
+            # asserts DTR on open; on the ESP32-S3 USB-Serial/JTAG that pulse
+            # resets the chip mid-session, so it stops ACKing through its boot
+            # and the Pi heartbeat watchdog fires.
+            self._serial = serial.Serial()
+            self._serial.port = self.port
+            self._serial.baudrate = self.baudrate
+            self._serial.timeout = self.rx_timeout_s
             self._serial.dtr = False
             self._serial.rts = False
+            self._serial.open()
+            self._serial.reset_input_buffer()
         except (serial.SerialException, OSError, ValueError) as exc:
             raise LinkError(f"cannot open {self.port}: {exc}") from exc
         self._open = True
@@ -139,6 +156,30 @@ class SerialLink(LinkBase):
             finally:
                 self._serial = None
                 self._open = False
+
+    def wait_ready(self, timeout_s: float = 5.0) -> None:
+        """Absorb the ESP32 boot window before the session is declared usable.
+
+        Opening the tty pulses DTR, and the ESP32-S3's native USB resets on
+        that. Without this wait the runtime arms its 2 s heartbeat watchdog
+        against a chip that is still booting, which is what surfaced as the
+        logged "OPEN FAULT — Pi/ESP32 link heartbeat loss".
+        """
+        deadline = time.monotonic() + timeout_s
+        probe = encode_message(FrameType.PING, b"", seq=0)
+        while True:
+            try:
+                self.write_frame(probe)
+                resp = decode_frame(self.read_frame(0.3))
+                if resp.frame_type is FrameType.PONG:
+                    return
+            except (LinkError, ProtocolError):
+                pass
+            if time.monotonic() >= deadline:
+                raise LinkError(
+                    f"ESP32 did not answer PING within {timeout_s:.1f}s of opening {self.port}"
+                )
+            time.sleep(0.1)
 
     def write_frame(self, frame: bytes) -> None:
         if self._serial is None or not self._open:
@@ -195,7 +236,7 @@ class SimulatedEsp32(LinkBase):
     """
 
     name = "simulated-esp32"
-    fw_version = "sim-2.0.0"
+    fw_version = "sim-2.1.0"
 
     def __init__(
         self,
@@ -356,6 +397,11 @@ class Esp32LinkClient:
 
     The safety gate produces a MotorCommand; the caller encodes it through
     `send_motor`. There is deliberately no raw frame escape hatch here.
+
+    `_tx_lock` makes one exchange atomic. The transport has a single reply
+    stream, so two threads that both write-then-read on it consume each other's
+    answers - which shows up as a CRC mismatch or a motor ACK handed to a sonar
+    reader, never as a clean error.
     """
 
     def __init__(self, link: LinkBase, default_timeout_s: float = 0.5, retries: int = 1) -> None:
@@ -363,13 +409,15 @@ class Esp32LinkClient:
         self.default_timeout_s = default_timeout_s
         self.retries = retries
         self._tx_seq = 0
+        self._tx_lock = threading.Lock()
 
     @property
     def is_open(self) -> bool:
         return self.link.is_open
 
-    def open(self) -> None:
+    def open(self, ready_timeout_s: float = 5.0) -> None:
         self.link.open()
+        self.link.wait_ready(ready_timeout_s)
 
     def close(self) -> None:
         self.link.close()
@@ -381,23 +429,24 @@ class Esp32LinkClient:
     def _transact(
         self, frame_type: FrameType, payload: bytes = b"", expect: FrameType | None = None
     ) -> Frame:
-        frame = encode_message(frame_type, payload, seq=self._next_seq())
-        self.link.write_frame(frame)
-        if expect is None:
-            return Frame(frame_type, frame[3], payload)
-        attempt = 0
-        while True:
-            try:
-                resp = decode_frame(self.link.read_frame(self.default_timeout_s))
-                if resp.frame_type in (FrameType.NACK,):
-                    raise LinkError("ESP32 NACK (command rejected)")
-                if resp.frame_type is expect:
-                    return resp
-            except (LinkError, ProtocolError):
-                attempt += 1
-                if attempt >= self.retries:
-                    raise
-                self.link.write_frame(frame)
+        with self._tx_lock:
+            frame = encode_message(frame_type, payload, seq=self._next_seq())
+            self.link.write_frame(frame)
+            if expect is None:
+                return Frame(frame_type, frame[3], payload)
+            attempt = 0
+            while True:
+                try:
+                    resp = decode_frame(self.link.read_frame(self.default_timeout_s))
+                    if resp.frame_type in (FrameType.NACK,):
+                        raise LinkError("ESP32 NACK (command rejected)")
+                    if resp.frame_type is expect:
+                        return resp
+                except (LinkError, ProtocolError):
+                    attempt += 1
+                    if attempt >= self.retries:
+                        raise
+                    self.link.write_frame(frame)
 
     def ping(self) -> bool:
         try:

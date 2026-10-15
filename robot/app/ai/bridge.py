@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import base64
 import logging
+import re
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -35,10 +36,10 @@ from app.missions.planner import resolve_route
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from app.controllers.interfaces import (
+        CameraController,
         ControllerRegistry,
         MissionController,
         NavigationController,
-        VisionController,
     )
 
 logger = logging.getLogger("robot.ai.bridge")
@@ -83,10 +84,22 @@ def assert_no_motor_path(*objects: object) -> None:
 class RuntimeStateProvider:
     """Read-only snapshot of the live robot, for agent status tools.
 
-    Reads telemetry through the controller interfaces and the runtime's health
-    monitor. Every call is wrapped: a failing sensor yields `None` and the
-    agent reports "unknown" rather than a fabricated value.
+    Every call is wrapped: a failing sensor yields `None` and the agent reports
+    "unknown" rather than a fabricated value.
+
+    Link telemetry comes from the status board, not from the controllers. The
+    board holds the values the runtime tick already polled, so answering "what is
+    your battery" costs no serial frames and reports the same numbers the screen
+    shows. Reading `registry.ultrasonic` / `registry.battery` from here - on the
+    AI worker thread, while the control loop was mid-heartbeat on the same
+    `/dev/ttyACM0` - measured as `ProtocolError: crc mismatch` on the Pi
+    2026-10-13 19:24:51, because a write-then-read exchange on a shared serial
+    port is not atomic. `app.ui.feed` documents the same rule: the tick is the
+    only place that touches the link. The controllers are still read directly
+    when there is no board at all, which is a bench script, not the service.
     """
+
+    _SONAR_LABELS = ("front_left", "front_center", "front_right", "rear")
 
     def __init__(self, runtime: Any) -> None:
         assert_no_motor_path(runtime)
@@ -95,29 +108,44 @@ class RuntimeStateProvider:
     def __call__(self) -> RobotStateView:
         runtime = self._runtime
         registry: ControllerRegistry = runtime.registry
+        board = getattr(runtime, "status", None)
 
-        # -- sonar ---------------------------------------------------------- #
         clearances: dict[str, float | None] = {
-            "front_left": None, "front_center": None,
-            "front_right": None, "rear": None,
+            label: None for label in self._SONAR_LABELS
         }
-        try:
-            scan = registry.ultrasonic.scan()
-            for label in clearances:
-                clearances[label] = scan.distance(label)
-        except Exception:  # noqa: BLE001 - a sensor fault must not break status
-            logger.warning("sonar scan failed while building agent state", exc_info=True)
-
-        # -- battery -------------------------------------------------------- #
         battery_volts: float | None = None
         battery_ok = False
-        try:
-            mv = registry.battery.read_mv()
-            if mv is not None and mv > 0:
-                battery_volts = round(mv / 1000.0, 2)
-                battery_ok = registry.battery.ok()
-        except Exception:  # noqa: BLE001
-            logger.warning("battery read failed while building agent state", exc_info=True)
+
+        if board is not None:
+            published = dict(getattr(board, "sonar_channels", None) or {})
+            for label in clearances:
+                clearances[label] = published.get(label)
+            try:
+                mv = getattr(board, "battery_mv", None)
+                if mv is not None and mv > 0:
+                    battery_volts = round(mv / 1000.0, 2)
+                    battery_ok = str(getattr(board, "battery_health", "")) == "ok"
+            except Exception:  # noqa: BLE001 - a sensor fault must not break status
+                logger.warning("board battery read failed", exc_info=True)
+        else:
+            # -- sonar ------------------------------------------------------ #
+            try:
+                scan = registry.ultrasonic.scan()
+                for label in clearances:
+                    clearances[label] = scan.distance(label)
+            except Exception:  # noqa: BLE001
+                logger.warning("sonar scan failed while building agent state",
+                               exc_info=True)
+
+            # -- battery ---------------------------------------------------- #
+            try:
+                mv = registry.battery.read_mv()
+                if mv is not None and mv > 0:
+                    battery_volts = round(mv / 1000.0, 2)
+                    battery_ok = registry.battery.ok()
+            except Exception:  # noqa: BLE001
+                logger.warning("battery read failed while building agent state",
+                               exc_info=True)
 
         # -- safety + mission ----------------------------------------------- #
         try:
@@ -141,18 +169,22 @@ class RuntimeStateProvider:
             logger.warning("mission records unavailable", exc_info=True)
 
         camera: dict[str, Any] = {"enabled": False, "simulated": False}
-        try:
-            if registry.vision is not None:
-                health = registry.vision.health()
-                camera = {
-                    "enabled": True,
-                    "simulated": bool(health.get("simulated", True)),
-                    "frames_captured": health.get("frames_captured", 0),
-                    "frames_failed": health.get("frames_failed", 0),
-                    "healthy": bool(health.get("ok", False)),
-                }
-        except Exception:  # noqa: BLE001
-            logger.warning("vision health unavailable", exc_info=True)
+        # Cached probe result from the status board, for two reasons: this
+        # provider runs on the AI worker thread and a fresh `grab()` there would
+        # contend with the perception loop, and `registry.vision` only exists in
+        # simulation - reading it on real hardware told the model it had no
+        # camera while both cameras were delivering live frames.
+        probed = getattr(getattr(runtime, "status", None), "facts", None)
+        if probed is not None:
+            source = str(probed.camera_frame_source or "")
+            camera = {
+                "enabled": probed.camera_frame_ok is True,
+                "probed": probed.camera_frame_ok is not None,
+                "frame_ok": probed.camera_frame_ok,
+                "simulated": "simulated" in source,
+                "source": source,
+                "error": str(probed.camera_error or ""),
+            }
 
         return RobotStateView(
             lifecycle_state=runtime.state.state.value,
@@ -285,69 +317,149 @@ class RuntimeVisionAnalyzer:
 
     Used for both `analyze_scene` and `follow_person` detection.
 
+    The frame comes from `registry.camera`, the controller the status board
+    already trusts. `registry.vision` is only built in simulation, so reading it
+    here used to make the robot report "no camera" while both cameras were
+    delivering real frames to the screen.
+
     The frame is base64-encoded and handed to Ollama's image input. It is never
     written to the conversation log: the log records the *answer*, not the image
     (privacy, and the 2 MB cap would be blown instantly by frames anyway).
     """
 
+    # Which eye to answer from when the question is about a person or an object
+    # held up to the robot: the human camera looks at the operator, the ground
+    # camera looks at the floor.
+    ROLE_ORDER = ("human", "ground")
+    _GROUND_RE = re.compile(
+        r"\b(ground|floor|road|path|under|beneath|wheel|wheels|obstacle|"
+        r"in front of me|behind the robot)\b",
+        re.I,
+    )
+
     def __init__(
         self,
         client: OllamaClient,
-        vision: VisionController,
+        camera: CameraController,
         *,
         model: str,
         timeout_s: float = 60.0,
         max_side: int = 512,
+        num_ctx: int = 2048,
+        structured_output: bool = True,
+        keep_alive: str = "",
     ) -> None:
-        assert_no_motor_path(client, vision)
+        assert_no_motor_path(client, camera)
         self._client = client
-        self._vision = vision
+        self._camera = camera
         self._model = model
         self._timeout_s = timeout_s
         self._max_side = max_side
+        self._num_ctx = int(num_ctx)
+        # A look is the rare request and the expensive one to keep resident, so it
+        # hands its ~1.3 GB back quickly rather than pushing the text model out of
+        # the 3.8 GB the board shares with everything else.
+        self._keep_alive = keep_alive or None
+        # Which format the configured model can actually honour. Measured on the
+        # Pi 2026-10-13: qwen2.5vl:3b returns the requested JSON object, while
+        # moondream returned a bare bounding-box list with no answer text at all,
+        # so a small plain-answer model must be asked in plain words instead.
+        self._structured = bool(structured_output)
 
-    def _grab_png_b64(self) -> tuple[str, bool]:
-        """Return (base64 png, simulated). Raises LookupError if unavailable."""
-        # The vision controller wraps a VisionPipeline which has a _grab() method
-        # that returns a Frame with a numpy array.
-        pipeline = getattr(self._vision, "pipeline", None)
-        if pipeline is None or not hasattr(pipeline, "_grab"):
-            raise LookupError("vision controller has no camera pipeline")
+    def _grab(self, preferred: str | None = None) -> tuple[Any, str, bool]:
+        """Return (pixel array, role label, simulated) from one live frame.
+
+        Raises LookupError with the camera's own reason when there is nothing
+        real to look at - a failed capture is reported as a failure, never as a
+        black picture the model could describe.
+        """
+        if self._camera is None:
+            raise LookupError("no camera controller is wired in this build")
         try:
-            frame = pipeline._grab()
-        except Exception as exc:  # noqa: BLE001
-            raise LookupError(f"camera unavailable: {exc}") from exc
-        if frame is None:
+            frame = self._camera.grab()
+        except Exception as exc:  # noqa: BLE001 - a dead sensor is a fact to say
+            raise LookupError(f"camera unavailable: {type(exc).__name__}: {exc}") from exc
+        if not isinstance(frame, dict) or not frame:
             raise LookupError("camera returned no frame")
-        array = getattr(frame, "array", frame)
+        if frame.get("error"):
+            raise LookupError(f"camera unavailable: {frame['error']}")
+        data = frame.get("data")
+        arrays: dict[str, Any] = ({role: arr for role, arr in data.items()
+                                   if arr is not None} if isinstance(data, dict)
+                                  else ({"camera": data} if data is not None else {}))
+        if not arrays:
+            raise LookupError(
+                f"{frame.get('source') or 'camera'} backend returned no pixels"
+                + (f" ({frame.get('note')})" if frame.get("note") else ""))
+        order = [preferred] if preferred else []
+        order += [r for r in self.ROLE_ORDER if r != preferred]
+        role = next((r for r in order if r in arrays), sorted(arrays)[0])
+        return arrays[role], role, bool(frame.get("simulated"))
+
+    def _encode(self, array: Any) -> str:
         try:
             from app.perception.vision.preprocess import resize
 
             small = resize(array, self._max_side, self._max_side)
-            encoded = base64.b64encode(_encode_png(small)).decode("ascii")
-            return encoded, bool(getattr(frame, "simulated", True))
+            return base64.b64encode(_encode_png(small)).decode("ascii")
         except LookupError:
             raise
         except Exception as exc:  # noqa: BLE001
             raise LookupError(f"could not encode frame: {exc}") from exc
 
-    def describe(self, question: str) -> dict[str, Any]:
-        encoded, simulated = self._grab_png_b64()
+    _PLAIN_PROMPT_TAIL = (
+        "Answer in one short sentence of plain words. Do not output JSON, "
+        "coordinates, or a list."
+    )
+    _JSON_PROMPT_TAIL = (
+        'Answer as JSON: {"answer": str, "people_visible": int, '
+        '"people_boxes": [[x0,y0,x1,y1], ...], "obstacles": str}'
+    )
+    # A small base-style vision model is not an instruction model. Measured on
+    # the Pi 2026-10-13 with moondream: the sentence above answered `''`, the
+    # same frame asked as `"<image>\nWhat is in the image?"` answered correctly
+    # in 34 s. `<image>` is the token Ollama's moondream template looks for.
+    _PLAIN_IMAGE_TOKEN = "<image>"
+    # Measured on the Pi 2026-10-13 with moondream: the empties come in a
+    # cluster, not one at a time. One look answered three requests in 4.0 s with
+    # `''` (retries 1 and 2 each cost ~2 s), and the look either side of it
+    # answered in full in 49.2 s and 38.3 s. So repeating the same words is not
+    # the fix - the neutral "Describe this image." form is the one that answered
+    # in every measurement in this session, so an unanswered question falls back
+    # to it and the result says plainly that the answer is a description.
+    _PLAIN_ATTEMPTS_PER_PROMPT = 2
+    _PLAIN_FALLBACK_QUESTION = "Describe this image."
+    # Never start another try unless this much of the operator's look budget is
+    # still left; past that the answer is reported as a failure.
+    _PLAIN_RETRY_MIN_S = 15.0
+
+    def describe(self, question: str, *, max_tokens: int = 200) -> dict[str, Any]:
+        # Both eyes are wired; a question picks which one answers. Pointing at the
+        # floor goes to the ground camera, anything else - a face, a hand held up
+        # - goes to the one that looks at the operator.
+        preferred = "ground" if self._GROUND_RE.search(question or "") else "human"
+        array, role, simulated = self._grab(preferred)
+        encoded = self._encode(array)
+        options = {"temperature": 0.0, "num_predict": int(max_tokens),
+                   "num_ctx": self._num_ctx}
+        if not self._structured:
+            return self._describe_plain(question, encoded, role, simulated, options)
         prompt = (
-            "Look at this robot camera frame and answer briefly and factually.\n"
+            f"Look at this frame from the robot's {role} camera and answer briefly "
+            "and factually.\n"
             "Report only what is actually visible. If something is not visible or "
             "you are unsure, say so explicitly instead of guessing.\n"
-            f"Question: {question}\n"
-            'Answer as JSON: {"answer": str, "people_visible": int, '
-            '"people_boxes": [[x0,y0,x1,y1], ...], "obstacles": str}'
+            "Keep the answer to one short sentence.\n"
+            f"Question: {question}\n" + self._JSON_PROMPT_TAIL
         )
         try:
             data = self._client.generate_json(
                 prompt,
                 model=self._model,
-                options={"temperature": 0.0, "num_predict": 200},
+                options=options,
                 images_b64=[encoded],
                 timeout_s=self._timeout_s,
+                keep_alive=self._keep_alive,
             )
         except OllamaClientError as exc:
             raise LookupError(f"vision model unavailable: {exc}") from exc
@@ -362,8 +474,106 @@ class RuntimeVisionAnalyzer:
             "people_visible": people_count,
             "people_boxes": data.get("people_boxes") or [],
             "obstacles": data.get("obstacles"),
+            "camera": role,
             "simulated": simulated,
-            "note": "single-frame local VLM description; not a tracked detection",
+            "note": ("single-frame local VLM description; not a tracked detection"
+                     + (" - SIMULATED frame" if simulated else "")),
+        }
+
+    def _describe_plain(
+        self,
+        question: str,
+        encoded: str,
+        role: str,
+        simulated: bool,
+        options: dict[str, Any],
+    ) -> dict[str, Any]:
+        """One sentence back, exactly as the small model said it.
+
+        Used when `structured_output` is off because the configured model cannot
+        hold a JSON contract. Nothing here invents a count or a box that the
+        model did not give.
+
+        Every ask re-uses the frame that was already captured - only the request
+        is repeated - and repeats get whatever is left of the look budget, so a
+        fallback can never push the operator past the time one look is allowed
+        to take.
+        """
+        asked = f"{self._PLAIN_IMAGE_TOKEN}\n{question}"
+        fallback = f"{self._PLAIN_IMAGE_TOKEN}\n{self._PLAIN_FALLBACK_QUESTION}"
+        forms = [(asked, False)]
+        if question.strip().casefold() != self._PLAIN_FALLBACK_QUESTION.casefold():
+            forms.append((fallback, True))
+        # Round-robin the forms instead of exhausting one before opening the
+        # next. Measured on the board 2026-10-13, in the live service: a spoken
+        # ask the model would not answer spent 285.9 s and 299.1 s on two repeats
+        # of the operator's own words and then failed with "no answer" - the retry
+        # floor had nothing left, so `Describe this image.`, the one form that
+        # answered in every measurement in this session, was never sent.
+        schedule = [form for _ in range(self._PLAIN_ATTEMPTS_PER_PROMPT)
+                    for form in forms]
+
+        spoken = ""
+        attempts = 0
+        as_description = False
+        deadline = time.monotonic() + self._timeout_s
+        # A short configured budget gets a proportionally short retry floor, but
+        # never a free one: under ~3 s total there is no time to look again.
+        retry_floor = max(1.0, min(self._PLAIN_RETRY_MIN_S, self._timeout_s / 3.0))
+        for prompt, is_fallback in schedule:
+            per_request_s = self._timeout_s
+            if attempts:
+                remaining = deadline - time.monotonic()
+                if remaining < retry_floor:
+                    break
+                per_request_s = remaining
+            attempts += 1
+            try:
+                text = self._client.generate(
+                    prompt,
+                    model=self._model,
+                    options=options,
+                    images_b64=[encoded],
+                    timeout_s=per_request_s,
+                    keep_alive=self._keep_alive,
+                )
+            except OllamaClientError as exc:
+                raise LookupError(f"vision model unavailable: {exc}") from exc
+            # Measured with moondream on the Pi: the answer begins with a
+            # newline and keeps going for the whole budget, so one sentence is
+            # cut here rather than trusted from a model not asked to stop.
+            answer = str(text or "").strip()
+            if not answer:
+                continue
+            first = re.split(r"(?<=[.!?])\s", answer, maxsplit=1)
+            spoken = (first[0] if first else "").strip()
+            if spoken:
+                as_description = is_fallback
+                break
+        if not spoken:
+            raise LookupError(
+                "vision model returned no answer"
+                + (f" after {attempts} attempts" if attempts > 1 else ""))
+        note = ("single-frame local VLM description in plain words; no count "
+                "or box is inferred")
+        if as_description:
+            # The operator asked a question and the model would only describe.
+            # Say which of the two this sentence is, rather than passing a
+            # description off as an answer to the question.
+            note += (f"; the model gave no answer to {question!r} and answered "
+                     "a description of the frame instead")
+        if simulated:
+            note += " - SIMULATED frame"
+        return {
+            "answer": spoken[:240],
+            "people_visible": None,
+            "people_boxes": [],
+            "obstacles": None,
+            "camera": role,
+            "simulated": simulated,
+            "attempts": attempts,
+            "asked_as_description": as_description,
+            "note": note,
         }
 
     def detect_person(self) -> dict[str, Any]:
@@ -373,6 +583,16 @@ class RuntimeVisionAnalyzer:
         fabricated "no people". A follow mission must not start on a guess.
         """
         result = self.describe("How many people are visible, and where?")
+        if result.get("people_visible") is None:
+            # A plain-words model was asked for a sentence, not a count, so it
+            # never claimed nobody is there. Reporting "no person visible" here
+            # would turn a format limitation into a fake perception fact, and a
+            # follow mission would start or stop on that.
+            return {"detected": False,
+                    "reason": ("the configured vision model answers in plain words "
+                               "and reports no person count"),
+                    "simulated": result.get("simulated", True),
+                    "unsupported": True}
         count = int(result.get("people_visible") or 0)
         if count <= 0:
             return {"detected": False, "reason": "no person visible in frame",
@@ -399,11 +619,15 @@ def _encode_png(array) -> bytes:
     h, w = array.shape[0], array.shape[1]
 
     def chunk(tag: bytes, data: bytes) -> bytes:
+        # PNG order is length, type, DATA, then the CRC of type+data. Putting the
+        # CRC before the data produces a file that starts with a valid signature
+        # and Ollama rejects outright ("Failed to load image"), which is exactly
+        # how the vision pass died on 2026-10-13.
         return (
             struct.pack(">I", len(data))
             + tag
-            + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
             + data
+            + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
         )
 
     raw = bytearray()
@@ -483,18 +707,25 @@ def build_agent_for_runtime(
     state_dir = resolve_state_dir()
 
     if vision_analyzer is None and config.vision_enabled:
-        vision = registry.vision
-        if vision is None:
+        # Both hardware modes build a camera controller; only simulation builds a
+        # vision controller. Wiring this to `registry.vision` meant the robot
+        # answered "I have no camera" on the bench with two live cameras attached.
+        camera = registry.camera
+        if camera is None:
             logger.warning(
-                "llm.vision_enabled is set but no vision controller is present; "
+                "llm.vision_enabled is set but no camera controller is present; "
                 "analyze_scene and follow_person will report unavailable"
             )
         else:
             vision_analyzer = RuntimeVisionAnalyzer(
                 client=OllamaClient(config.base_url, timeout_s=config.request_timeout_s),
-                vision=vision,
+                camera=camera,
                 model=config.vision_model or config.model,
                 timeout_s=config.vision_timeout_s,
+                max_side=config.vision_max_side,
+                num_ctx=config.num_ctx,
+                structured_output=config.vision_structured_output,
+                keep_alive=config.vision_keep_alive,
             )
 
     if web_search is None and config.web_search_enabled:

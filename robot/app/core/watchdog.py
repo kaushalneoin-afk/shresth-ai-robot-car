@@ -78,6 +78,10 @@ class HeartbeatWatchdog:
         return False
 
     @property
+    def armed(self) -> bool:
+        return self._armed
+
+    @property
     def fired(self) -> bool:
         return self._fired
 

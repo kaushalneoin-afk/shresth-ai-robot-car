@@ -12,11 +12,15 @@ encode/decode over `Esp32LinkClient`, never touch pins directly.
 
 from __future__ import annotations
 
+import threading
 import time
 from typing import TYPE_CHECKING
 
+from app.config.models import VisionConfig
+from app.diagnostics.logging_setup import get_logger
 from app.hardware.base import (
     BatteryMonitor,
+    Camera,
     DistanceSample,
     MotorDriver,
     MotorState,
@@ -26,6 +30,8 @@ from app.hardware.base import (
 
 if TYPE_CHECKING:
     from app.communication.link import Esp32LinkClient
+
+logger = get_logger("hardware.real")
 
 # Matches configs/hardware.yaml `ultrasonic.*.angle_deg`.
 _ANGLES: dict[str, float] = {
@@ -136,9 +142,86 @@ class RealBatteryMonitor(BatteryMonitor):
         return None
 
 
+class RealCamera(Camera):
+    """Role-aware camera capture for `hardware-test` mode.
+
+    Delegates to the existing multicam pipeline rather than inventing a second
+    capture path, so the runtime and `scripts/camera_roles.py` exercise the same
+    identity-based selection (libcamera Id/Model, never /dev/video* numbering).
+
+    The pipeline is opened lazily on the first grab: libcamera startup must not
+    be able to stall the robot's boot or hold the serial loop. `source` is
+    carried in every frame dict so a synthetic frame can never be shown as a
+    live capture, and a total failure returns `ok: False` with the reason
+    instead of an empty frame.
+    """
+
+    def __init__(self, vision_config: VisionConfig, mode: str) -> None:
+        self.config = vision_config
+        self.mode = mode
+        self._pipeline = None
+        self._lock = threading.Lock()
+
+    def _ensure_pipeline(self):
+        from app.perception.vision.multicam import build_multicam_pipeline
+
+        with self._lock:
+            if self._pipeline is None:
+                pipeline = build_multicam_pipeline(self.config, mode=self.mode)
+                pipeline.open()
+                self._pipeline = pipeline
+            return self._pipeline
+
+    def grab(self) -> dict:
+        try:
+            pipeline = self._ensure_pipeline()
+        except Exception as exc:  # noqa: BLE001 - a dead sensor is a fact to show
+            return {"ok": False, "data": None, "source": "none",
+                    "error": f"camera pipeline unavailable: {type(exc).__name__}: {exc}"}
+        try:
+            frames = pipeline.grab_role_frames()
+            statuses = pipeline.status()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "data": None, "source": "none",
+                    "error": f"capture raised {type(exc).__name__}: {exc}"}
+        live = {role: frame for role, frame in frames.items() if frame is not None}
+        if not live:
+            detail = "; ".join(
+                f"{role}={status.get('state')}"
+                + (f"({status['detail']})" if status.get("detail") else "")
+                for role, status in statuses.items()
+            )
+            return {"ok": False, "data": None, "source": "none",
+                    "error": f"no frame from any camera role: {detail or 'no channels'}",
+                    "roles": statuses}
+        simulated = all(bool(frame.simulated) for frame in live.values())
+        first = next(iter(live.values()))
+        return {
+            "ok": True,
+            "width": first.width,
+            "height": first.height,
+            "data": {role: frame.array for role, frame in live.items()},
+            "source": "simulated" if simulated else "real",
+            "simulated": simulated,
+            "roles": statuses,
+            "note": ("SIMULATED frames - no real camera produced one"
+                     if simulated else "real frames from the wired cameras"),
+        }
+
+    def close(self) -> None:
+        with self._lock:
+            if self._pipeline is not None:
+                try:
+                    self._pipeline.close()
+                except Exception:  # noqa: BLE001 - teardown is best effort
+                    logger.debug("camera teardown raised", exc_info=True)
+                self._pipeline = None
+
+
 __all__ = [
     "BATTERY_SETTLE_S",
     "Esp32MotorDriver",
     "RealBatteryMonitor",
+    "RealCamera",
     "RealUltrasonic",
 ]

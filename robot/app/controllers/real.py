@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from app.controllers.simulated import (
     SimBatteryMonitor,
+    SimCameraController,
     SimEsp32Controller,
     SimMotorController,
     SimUltrasonicController,
@@ -37,8 +38,22 @@ class RealBatteryMonitorController(SimBatteryMonitor):
     simulated = False
 
 
+class RealCameraController(SimCameraController):
+    """Camera controller over a real capture backend.
+
+    `simulated = False` describes the wiring, not the pixels: each frame dict
+    still carries its own `simulated`/`source`, because libcamera can come up
+    with no usable device and the backend then produces labelled synthetic
+    frames. Consumers must trust the frame flag, never this class attribute.
+    """
+
+    name = "camera"
+    simulated = False
+
+
 __all__ = [
     "RealBatteryMonitorController",
+    "RealCameraController",
     "RealEsp32Controller",
     "RealMotorController",
     "RealUltrasonicController",

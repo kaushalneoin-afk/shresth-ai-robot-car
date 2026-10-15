@@ -35,11 +35,34 @@ _UNSET: Any = object()
 
 
 class FakeClient:
-    """Stands in for OllamaClient. Records prompts, returns scripted JSON."""
-    def __init__(self, response: Any = _UNSET, raises: Exception | None = None) -> None:
+    """Stands in for OllamaClient. Records prompts, returns scripted JSON.
+
+    `generate` is the plain-text path chat mode uses; `generate_json` is the
+    tool-shaped path. Both are recorded separately so a test can assert which
+    prompt a given utterance paid for.
+
+    `loaded` answers `/api/ps` - which models Ollama currently holds in RAM.
+    `journal` is an optional shared list the vision fake also writes to, for
+    tests that must prove the ORDER of a release, a look, and a re-warm rather
+    than only their contents.
+    """
+    def __init__(self, response: Any = _UNSET, raises: Exception | None = None,
+                 plain: str = "I am not moving right now.",
+                 loaded: list[str] | None = None,
+                 journal: list[str] | None = None,
+                 stream_fragments: list[str] | None = None) -> None:
         self.response = {"reply": "ok", "tools": []} if response is _UNSET else response
         self.raises = raises
+        self.plain = plain
+        self.loaded = list(loaded or [])
+        self.journal = journal
+        self.stream_fragments = stream_fragments
         self.prompts: list[str] = []
+        self.plain_prompts: list[tuple[str, str]] = []
+        self.plain_options: list[dict[str, Any]] = []
+        self.plain_keep_alives: list[Any] = []
+        self.plain_timeouts: list[Any] = []
+        self.stream_prompts: list[tuple[str, str]] = []
         self.models_requested: list[str] = []
         self.ping_result: str | None = "0.35.0"
         self.pinged = 0
@@ -48,8 +71,31 @@ class FakeClient:
         self.pinged += 1
         return self.ping_result
 
+    def loaded_models(self) -> list[str]:
+        return list(self.loaded)
+
     def has_model(self, model: str) -> bool:
         return True
+
+    def generate(
+        self,
+        prompt: str,
+        model: str = "",
+        system: str | None = None,
+        options: dict[str, Any] | None = None,
+        timeout_s: float | None = None,
+        **kw: Any,
+    ) -> str:
+        self.plain_prompts.append((system or "", prompt))
+        self.plain_options.append(options or {})
+        self.plain_keep_alives.append(kw.get("keep_alive"))
+        self.plain_timeouts.append(timeout_s)
+        self.models_requested.append(model)
+        if self.journal is not None:
+            self.journal.append(f"generate:{kw.get('keep_alive')}")
+        if self.raises is not None:
+            raise self.raises
+        return self.plain
 
     def generate_json(
         self, prompt: str, model: str = "", system: str | None = None, **kw: Any
@@ -59,6 +105,21 @@ class FakeClient:
         if self.raises is not None:
             raise self.raises
         return self.response
+
+    def generate_stream(self, prompt: str, model: str = "",
+                        system: str | None = None, options: dict | None = None,
+                        timeout_s: float | None = None, **kw: Any):
+        self.stream_prompts.append((system or "", prompt))
+        self.models_requested.append(model)
+
+        def _iter():
+            if self.raises is not None:
+                raise self.raises
+            fragments = (self.stream_fragments if self.stream_fragments is not None
+                         else [self.plain])
+            yield from fragments
+
+        return _iter()
 
 
 def make_state(**kw: Any) -> RobotStateView:
@@ -97,29 +158,69 @@ class MissionSpy:
         return {"ok": True, "action": action}
 
 
+class VisionSpy:
+    """Stands in for `RuntimeVisionAnalyzer`: records the ask, replies scripted."""
+
+    def __init__(self, result: dict[str, Any] | None = None,
+                 raises: Exception | None = None,
+                 journal: list[str] | None = None) -> None:
+        self.result = result if result is not None else {
+            "answer": "A hand with five fingers held up.",
+            "people_visible": 1, "people_boxes": [], "obstacles": "none",
+            "camera": "human", "simulated": False,
+            "note": "single-frame local VLM description",
+        }
+        self.raises = raises
+        self.journal = journal
+        self.calls: list[tuple[str, int]] = []
+
+    def describe(self, question: str, *, max_tokens: int = 200) -> dict[str, Any]:
+        self.calls.append((question, max_tokens))
+        if self.journal is not None:
+            self.journal.append("look")
+        if self.raises is not None:
+            raise self.raises
+        return dict(self.result)
+
+
 def make_agent(
     client: FakeClient,
     mission: MissionSpy | None = None,
     *,
     log: ConversationLog | None = None,
     search_fn: Any = None,
+    vision: Any = None,
+    state: RobotStateView | None = None,
     **cfg: Any,
 ) -> AIAgent:
-    base = dict(enabled=True, model="qwen2.5vl:3b", request_timeout_s=1.0, total_timeout_s=5.0)
+    base = dict(enabled=True, model="qwen2.5vl:3b", request_timeout_s=1.0,
+                total_timeout_s=5.0,
+                # This harness pins the tool-shaped prompt, which is what the
+                # suite below was written against. `TestChatMode` opts the short
+                # prompt in explicitly; the production default is on.
+                chat_mode=False)
     base.update(cfg)
     return AIAgent(
         config=LlmConfig(**base),
-        state_provider=make_state,
+        state_provider=(lambda: state) if state is not None else make_state,
         mission_requester=mission,
         client=client,  # type: ignore[arg-type]
         log=log,
         search_fn=search_fn,
+        vision_analyzer=vision,
     )
 
 
 # --------------------------------------------------------------------------- #
 # Tool schema validation
 # --------------------------------------------------------------------------- #
+
+
+def chat_agent(client: FakeClient, mission: MissionSpy | None = None,
+               **cfg: Any) -> AIAgent:
+    """An agent on the short chat prompt - the default on the Pi 4B."""
+    cfg.setdefault("chat_mode", True)
+    return make_agent(client, mission, **cfg)
 
 
 class TestToolValidation:
@@ -411,6 +512,196 @@ class TestAgentReplies:
         res = agent.tools.execute("search_web", {"query": "weather", "max_results": 2})
         assert res.ok is True
         assert res.data["results"] == ["weather"]
+
+
+class TestLookPath:
+    """The deterministic "look" path: a picture question reaches a camera even
+    when the text model never emits the `analyze_scene` call it would need."""
+
+    def test_visual_question_is_answered_by_looking(self) -> None:
+        client = FakeClient()
+        vision = VisionSpy()
+        agent = make_agent(client, vision=vision, vision_enabled=True)
+        reply = agent.ask("how many fingers am I holding up?")
+        assert vision.calls, "the question never reached the camera"
+        assert "fingers" in vision.calls[0][0].lower()
+        assert "five fingers" in reply.text.lower()
+        assert reply.degraded is False
+        assert reply.tool_results[0].tool == "analyze_scene"
+
+    def test_the_text_model_is_not_consulted_for_a_look(self) -> None:
+        # On a Pi 4 a text turn costs minutes and only re-says what the vision
+        # model already reported.
+        client = FakeClient()
+        agent = make_agent(client, vision=VisionSpy(), vision_enabled=True)
+        agent.ask("what is this?")
+        assert client.prompts == []
+
+    def test_the_answer_is_bounded_in_tokens(self) -> None:
+        vision = VisionSpy()
+        agent = make_agent(FakeClient(), vision=vision, vision_enabled=True)
+        agent.ask("what do you see")
+        assert vision.calls[0][1] == agent.config.vision_max_tokens
+
+    def test_a_failed_look_is_spoken_as_a_failed_look(self) -> None:
+        vision = VisionSpy(raises=LookupError("no frame from any camera role"))
+        agent = make_agent(FakeClient(), vision=vision, vision_enabled=True)
+        reply = agent.ask("what is this?")
+        assert reply.degraded is True
+        assert "no frame from any camera role" in reply.text
+        assert "five fingers" not in reply.text
+
+    def test_a_simulated_frame_is_labelled_out_loud(self) -> None:
+        vision = VisionSpy({"answer": "A test pattern.", "simulated": True,
+                            "camera": "camera"})
+        agent = make_agent(FakeClient(), vision=vision, vision_enabled=True)
+        reply = agent.ask("what do you see?")
+        assert "simulated" in reply.text.lower()
+        assert reply.simulated is True
+
+    def test_no_vision_wired_leaves_the_turn_with_the_model(self) -> None:
+        client = FakeClient({"reply": "I cannot see.", "tools": []})
+        agent = make_agent(client, vision=None, vision_enabled=True)
+        agent.ask("what is this?")
+        assert client.prompts, "the turn should still reach the text model"
+
+    def test_disabled_vision_does_not_look(self) -> None:
+        vision = VisionSpy()
+        agent = make_agent(FakeClient(), vision=vision, vision_enabled=False)
+        agent.ask("what is this?")
+        assert vision.calls == []
+
+    def test_an_action_is_not_answered_by_looking(self) -> None:
+        # "Follow the person you see" is a mission request. Looking first would
+        # spend minutes of decoding on a turn the planner owns.
+        client = FakeClient({"reply": "Following.", "tools": []})
+        vision = VisionSpy()
+        agent = make_agent(client, vision=vision, vision_enabled=True)
+        agent.ask("follow the person you see")
+        assert vision.calls == []
+        assert client.prompts
+
+
+class TestModelRoutingTruth:
+    """The one assignment the operator spec allows: qwen answers every text
+    turn, moondream is asked only when a real look is needed, and neither role
+    is ever silently swapped - in either direction, or on failure.
+
+    Two routings were fixed for this: the bare-verb visual regex, which sent
+    ordinary sentences containing "look"/"watch"/"see" through a 100 s vision
+    pass, and the missing plain spatial ask - "what is in front of you?" names
+    no perception verb at all, so the old pattern left it with the text model.
+    """
+
+    def test_the_plain_spatial_ask_opens_the_camera(self) -> None:
+        client = FakeClient()
+        vision = VisionSpy()
+        agent = chat_agent(client, vision=vision, vision_enabled=True,
+                           vision_model="moondream")
+        agent.ask("what is in front of you?")
+        assert vision.calls, "the spec's own camera question never reached a look"
+
+    def test_small_talk_verbs_do_not_open_the_camera(self) -> None:
+        for chatter in ("look on the bright side", "watch a movie tonight",
+                        "how are you today", "what is python",
+                        "explain what a robot is"):
+            client = FakeClient()
+            vision = VisionSpy()
+            agent = chat_agent(client, vision=vision, vision_enabled=True,
+                               model="qwen2.5:0.5b-instruct",
+                               vision_model="moondream")
+            agent.ask(chatter)
+            assert vision.calls == [], chatter
+            assert client.models_requested == ["qwen2.5:0.5b-instruct"], chatter
+
+    def test_a_failed_text_model_degrades_and_never_borrows_moondream(
+        self,
+    ) -> None:
+        # `fallback: degraded` means the rule path answers when the text model
+        # is down. The vision model is not an alternative text model: routing a
+        # text turn to it would cost minutes and answer from a base completion
+        # model with no instruction tuning.
+        client = FakeClient(raises=OllamaClientError("ollama is down"))
+        vision = VisionSpy()
+        agent = chat_agent(client, vision=vision, vision_enabled=True,
+                           model="qwen2.5:0.5b-instruct",
+                           vision_model="moondream")
+        reply = agent.ask("explain what a robot is")
+        assert reply.degraded is True
+        assert vision.calls == []
+        assert "moondream" not in client.models_requested
+
+
+class TestVisionResidencyHandoff:
+    """A look only answers on this board when the vision model has the RAM alone.
+
+    Measured on the Pi 4B 2026-10-14: a visual ask with llama3.2:1b resident did
+    not finish - 301.9 s and 360.1 s, twice, with MemAvailable pinned near
+    1.14 GB throughout - while the same request shape answered in 34-49 s on
+    2026-10-13 when moondream was the only model loaded. Two ~1.3-1.5 GB models
+    do not fit in 3.8 GB, so the agent must evict the text model BEFORE taking
+    the frame, and start it back the moment the look is over.
+    """
+
+    def test_a_look_evicts_the_resident_text_model_first(self) -> None:
+        journal: list[str] = []
+        client = FakeClient(loaded=["llama3.2:1b"], journal=journal)
+        vision = VisionSpy(journal=journal)
+        agent = make_agent(client, vision=vision, vision_enabled=True,
+                           model="llama3.2:1b")
+        reply = agent.ask("what is this?")
+        # Release, then look, then re-warm - in that order. An eviction after
+        # the frame would free RAM the look needed.
+        assert journal == ["generate:0", "look", "generate:60m"]
+        assert "five fingers" in reply.text.lower()
+
+    def test_an_idle_board_is_not_loaded_just_to_be_released(self) -> None:
+        # keep_alive="0" on a model that is not resident makes Ollama LOAD it and
+        # then drop it: the eviction would itself become the cold load it avoids.
+        client = FakeClient(loaded=[])
+        agent = make_agent(client, vision=VisionSpy(), vision_enabled=True,
+                           model="llama3.2:1b")
+        agent.ask("what is this?")
+        assert "0" not in client.plain_keep_alives
+
+    def test_a_different_resident_model_is_left_alone(self) -> None:
+        # moondream already owns the RAM; evicting it would guarantee the look
+        # has to load it a second time.
+        client = FakeClient(loaded=["moondream:latest"])
+        agent = make_agent(client, vision=VisionSpy(), vision_enabled=True,
+                           model="llama3.2:1b")
+        agent.ask("what is this?")
+        assert "0" not in client.plain_keep_alives
+        assert client.plain_keep_alives == ["60m"]
+
+    def test_a_failed_eviction_still_looks(self) -> None:
+        client = FakeClient(loaded=["llama3.2:1b"],
+                            raises=OllamaClientError("ollama busy"))
+        vision = VisionSpy()
+        agent = make_agent(client, vision=vision, vision_enabled=True,
+                           model="llama3.2:1b")
+        reply = agent.ask("what is this?")
+        assert vision.calls, "a refused release must not cancel the look"
+        assert "five fingers" in reply.text.lower()
+
+    def test_the_re_warm_uses_the_cold_load_budget(self) -> None:
+        # The reload right after a look is a cold load; chat_timeout_s (75 s) is
+        # shorter than the measured 89.9 s and would report failure while the
+        # model was still coming up.
+        client = FakeClient(loaded=["llama3.2:1b"])
+        agent = make_agent(client, vision=VisionSpy(), vision_enabled=True,
+                           model="llama3.2:1b")
+        agent.ask("what is this?")
+        assert client.plain_timeouts[-1] == agent.config.warm_up_timeout_s
+
+    def test_a_non_vision_turn_does_not_touch_residency(self) -> None:
+        # Evicting on every question would make each answer pay for a reload.
+        client = FakeClient(loaded=["llama3.2:1b"], response={"reply": "Paris.",
+                                                              "tools": []})
+        agent = make_agent(client, vision=VisionSpy(), vision_enabled=True,
+                           model="llama3.2:1b")
+        agent.ask("what is the capital of France")
+        assert client.plain_keep_alives == []
 
 
 class TestFalsePromiseSuppression:
@@ -847,7 +1138,7 @@ class TestConfig:
         cfg = LlmConfig()
         assert cfg.enabled is False
         assert cfg.fallback == "degraded"
-        assert cfg.model == "qwen2.5vl:3b"
+        assert cfg.model == "qwen2.5:0.5b-instruct"
 
     def test_single_model_serves_vision(self) -> None:
         cfg = LlmConfig(vision_model="")
@@ -870,12 +1161,235 @@ class TestConfig:
         monkeypatch.setenv("PIEBOT_LLM_ENABLED", "false")
         assert load_robot_config().llm.enabled is False
 
+    def test_the_residency_budgets_ship_and_can_be_overridden(
+        self, monkeypatch
+    ) -> None:
+        from app.config.loader import load_robot_config
+
+        cfg = load_robot_config()
+        assert cfg.llm.keep_alive == "60m"
+        assert cfg.llm.vision_keep_alive == "10s"
+        monkeypatch.setenv("PIEBOT_LLM_VISION_KEEP_ALIVE", "5s")
+        assert load_robot_config().llm.vision_keep_alive == "5s"
+
     def test_env_bad_number_rejected(self, monkeypatch) -> None:
         from app.config.loader import load_robot_config
 
         monkeypatch.setenv("PIEBOT_LLM_TIMEOUT_S", "not-a-number")
         with pytest.raises(ValueError, match="must be a number"):
             load_robot_config()
+
+
+class TestChatMode:
+    """Answering a plain question from a prompt a Pi 4B can prefill.
+
+    Measured on the board 2026-10-13 with moondream: prefill runs 6-9 tok/s, the
+    tool-shaped prompt is 1292 tokens (65-112 s before the first token, so every
+    spoken question degraded to "the AI assistant is unavailable"), while a
+    question plus a short identity line answered in 4.5 s warm and 136 s cold.
+
+    The first version of that prompt wrapped the question in "Operator: ... /
+    Answer:", and on the board it answered nothing at all: moondream's own
+    template supplies the " Answer:" cue, the duplicate read as an immediate stop
+    token, and every turn came back as an empty completion. The shape below is
+    the one that measured real answers ("France", "William Shakespeare", a
+    complete joke) in 1.4-16 s warm.
+    """
+
+    def test_a_plain_question_pays_only_the_chat_prompt(self) -> None:
+        client = FakeClient(plain="I keep my wheels still for now.")
+        agent = chat_agent(client)
+        reply = agent.ask("why are you not moving")
+        assert reply.degraded is False
+        assert reply.text == "I keep my wheels still for now."
+        assert client.prompts == []  # the 1292-token prompt was never built
+        system, prompt = client.plain_prompts[0]
+        assert "Available tools" not in system + prompt
+        assert "Current robot state" not in system + prompt
+        assert "why are you not moving" in prompt
+
+    def test_the_prompt_is_the_bare_question(self) -> None:
+        # Regression: moondream's Ollama template already ends with " Answer:", so
+        # a hand-written "Answer:" in the prompt duplicated the stop marker and the
+        # model answered every question with an empty completion (eval_count 1).
+        client = FakeClient(plain="France.")
+        chat_agent(client).ask("what is the capital of france")
+        _system, prompt = client.plain_prompts[0]
+        assert prompt == "what is the capital of france"
+        assert "Answer:" not in prompt
+        assert "Question:" not in prompt
+
+    def test_the_stable_part_is_the_system_field(self) -> None:
+        # Ollama caches by prompt prefix, so everything that never changes has to
+        # be identical and first; only the question may move between turns.
+        client = FakeClient()
+        agent = chat_agent(client)
+        agent.ask("what is your name")
+        agent.ask("do you like rain")
+        assert client.plain_prompts[0][0] == client.plain_prompts[1][0]
+        assert client.plain_prompts[0][1] != client.plain_prompts[1][1]
+
+    def test_the_answer_is_bounded_in_tokens(self) -> None:
+        # Decode, not the prompt, is what takes minutes on this board.
+        client = FakeClient()
+        chat_agent(client).ask("who are you")
+        assert client.plain_options[0]["num_predict"] == 30
+
+    def test_the_text_model_is_the_one_kept_resident(self) -> None:
+        # Loading a model measured 89.9 s cold against 0.62 s warm on this board
+        # (2026-10-13), and the chat model answers every spoken question, so its
+        # request carries the long residency budget a look does not.
+        client = FakeClient()
+        chat_agent(client).ask("who are you")
+        assert client.plain_keep_alives == ["60m"]
+
+    def test_warming_up_loads_the_model_for_the_configured_budget(self) -> None:
+        # The first spoken question after a boot used to pay the whole model load
+        # inside a 75 s budget and degrade. One token asks Ollama to do the load
+        # while nobody is waiting, and it stays loaded on the same budget.
+        client = FakeClient()
+        agent = chat_agent(client)
+        assert agent.warm_up() is True
+        assert client.plain_options[0]["num_predict"] == 1
+        assert client.plain_keep_alives == ["60m"]
+        assert client.models_requested == ["qwen2.5vl:3b"]
+
+    def test_warming_up_reports_an_unreachable_server(self) -> None:
+        client = FakeClient()
+        client.ping_result = None
+        assert chat_agent(client).warm_up() is False
+        assert client.plain_keep_alives == []
+
+    def test_a_number_the_robot_did_not_report_is_never_spoken(self) -> None:
+        # Chat mode hands the model no sensor values, so a number it claims about
+        # this robot is unverifiable by construction and the grounded path answers
+        # instead.
+        client = FakeClient(plain="My battery is 12.3 volts.")
+        reply = chat_agent(client).ask("tell me something")
+        assert reply.degraded is True
+        assert "12.3" not in reply.text
+
+    def test_a_distance_the_robot_did_not_measure_is_still_refused(self) -> None:
+        client = FakeClient(plain="The obstacle is 3.5 metres away.")
+        reply = chat_agent(client).ask("is there something in front of you")
+        assert reply.degraded is True
+        assert "3.5" not in reply.text
+
+    def test_a_world_fact_with_a_number_is_not_mistaken_for_telemetry(
+        self,
+    ) -> None:
+        # Measured on the board 2026-10-14: the guard that checked every number
+        # degraded correct general answers as if they were invented readings.
+        client = FakeClient(plain="Water boils at 100 degrees Celsius.")
+        reply = chat_agent(client).ask("what is the boiling point of water")
+        assert reply.degraded is False
+        assert "100" in reply.text
+
+    def test_the_chat_prompt_does_not_invite_refusal(self) -> None:
+        # Measured on the board 2026-10-14 with llama3.2:1b: with "say that you do
+        # not know when you do not" in the prompt it answered "I don't know." to
+        # all three world questions it knows, and answered all three correctly
+        # without the clause. The claims that must not be invented are guarded in
+        # code instead.
+        from app.ai.agent import _CHAT_SYSTEM
+
+        assert "do not know" not in _CHAT_SYSTEM.lower()
+        assert "never promise movement" in _CHAT_SYSTEM
+
+    def test_a_number_the_state_reports_is_allowed(self) -> None:
+        client = FakeClient(plain="The pack reads 7.51 volts.")
+        reply = chat_agent(client).ask("tell me something")
+        assert reply.degraded is False
+        assert "7.51" in reply.text
+
+    def test_a_denial_of_motion_is_not_treated_as_a_promise(self) -> None:
+        client = FakeClient(plain="I am not moving right now.")
+        reply = chat_agent(client).ask("why are you not moving")
+        assert reply.degraded is False
+        assert reply.text == "I am not moving right now."
+
+    def test_a_chat_answer_that_promises_motion_is_refused(self) -> None:
+        client = FakeClient(plain="I will start moving forward now.")
+        reply = chat_agent(client).ask("what will you do")
+        assert reply.degraded is True
+        assert "moving" not in reply.text
+
+    def test_a_base_model_continuation_is_cut_to_the_answer(self) -> None:
+        client = FakeClient(
+            plain="\nAgent: Hello there. I am SHRESTH AI.\nOperator: what next")
+        assert chat_agent(client).ask("greet me").text == "Hello there. I am SHRESTH AI."
+
+    def test_a_two_sentence_answer_keeps_its_punchline(self) -> None:
+        # Measured on the board 2026-10-13: moondream answered "tell me a joke
+        # about robots" with a question and its punchline in one continuation, and
+        # cutting at the first sentence made the robot ask the joke and never
+        # answer it. Both sentences were already generated, so this costs no decode.
+        client = FakeClient(
+            plain="\nWhy did the robot go to the doctor? Because it was feeling "
+                  "a little under the weather. It also wanted a tune up.")
+        assert chat_agent(client).ask("tell me a joke about robots").text == (
+            "Why did the robot go to the doctor? "
+            "Because it was feeling a little under the weather.")
+
+    def test_an_empty_chat_answer_degrades_instead_of_a_silent_turn(self) -> None:
+        assert chat_agent(FakeClient(plain="   ")).ask("who are you").degraded is True
+
+    def test_a_search_question_uses_the_tools_only_when_search_exists(self) -> None:
+        client = FakeClient(response={"reply": "looking it up", "tools": []})
+        chat_agent(client, search_fn=lambda q, n: {"results": []}).ask(
+            "search the web for the weather")
+        assert client.prompts and client.plain_prompts == []
+        assert "Available tools:" in client.prompts[0]
+
+    def test_a_search_question_without_a_search_endpoint_is_refused_not_invented(
+        self,
+    ) -> None:
+        # Measured on the board 2026-10-13: with `llm.web_search_enabled` off, the
+        # short prompt answered "what will the weather be tomorrow" with "Sunny" in
+        # 2.2 s. Fast, and a fabrication about a world this robot has no sensor
+        # for - so the turn is refused in code and the model is never asked.
+        client = FakeClient(plain="Sunny")
+        reply = chat_agent(client).ask("what will the weather be tomorrow")
+        assert client.plain_prompts == [] and client.prompts == []
+        assert reply.degraded is True
+        assert "Sunny" not in reply.text
+        assert "no web search" in reply.text.lower()
+        assert [r.tool for r in reply.tool_results] == ["search_web"]
+        assert reply.tool_results[0].unavailable is True
+
+    def test_a_motion_ask_uses_the_tools_only_while_the_gate_is_armed(self) -> None:
+        armed = FakeClient(response={"reply": "starting the patrol", "tools": []})
+        chat_agent(armed, MissionSpy()).ask("start a patrol")
+        assert armed.prompts and armed.plain_prompts == []
+
+        # This is today's demo config: the gate is DISARMED because the operator
+        # declared the drive system not ready, so no tool can move anything.
+        disarmed = FakeClient(plain="I am not ready to move.")
+        chat_agent(disarmed, MissionSpy(),
+                   state=make_state(gate_state="disarmed")).ask("start a patrol")
+        assert disarmed.plain_prompts and disarmed.prompts == []
+
+    def test_a_motion_ask_with_no_mission_requester_stays_in_chat(self) -> None:
+        client = FakeClient(plain="I cannot start a mission.")
+        chat_agent(client).ask("start a patrol")
+        assert client.plain_prompts and client.prompts == []
+
+    def test_chat_mode_off_leaves_the_tool_path_in_place(self) -> None:
+        client = FakeClient()
+        make_agent(client, chat_mode=False).ask("why are you not moving")
+        assert client.plain_prompts == []
+        assert "Current robot state (JSON):" in client.prompts[0]
+
+    def test_a_model_error_still_degrades_to_the_rule_based_answer(self) -> None:
+        client = FakeClient(raises=OllamaClientError("ollama is down"))
+        reply = chat_agent(client).ask("who are you")
+        assert reply.degraded is True
+
+    def test_chat_mode_is_the_default_because_the_board_cannot_prefill_otherwise(self) -> None:
+        # Flipping this off without a faster machine puts every spoken question
+        # back on the path that measured 65-112 s of prefill and always degraded.
+        assert LlmConfig().chat_mode is True
+        assert LlmConfig().chat_timeout_s >= 60.0
 
 
 class TestOllamaClient:
@@ -954,3 +1468,149 @@ class TestOllamaClient:
         monkeypatch.setattr("app.ai.ollama_client.urllib.request.urlopen", boom)
         with pytest.raises(OllamaClientError):
             client.list_models()
+
+
+class TestInstantAnswers:
+    """`2 + 2` is computed, never generated.
+
+    Measured on the board 2026-10-14: a warm llama3.2 turn costs 3-21 s, a cold
+    one up to 90 s, and the boot-time warm-up failed outright with Ollama's HTTP
+    500 "timed out waiting for llama-server to start". An operator asking a
+    one-second question of a robot that is loading a model hears a robot that
+    does not work, so anything computable is answered before the model is asked.
+    """
+
+    def test_arithmetic_never_reaches_the_model(self) -> None:
+        client = FakeClient(raises=OllamaClientError("the model must not be asked"))
+        reply = chat_agent(client).ask("what is 2 plus 2")
+        assert reply.text == "2 plus 2 is 4."
+        assert reply.degraded is False
+        assert reply.model == "deterministic"
+        assert reply.latency_s < 0.05
+        assert client.plain_prompts == [] and client.models_requested == []
+
+    def test_it_answers_even_with_the_llm_switched_off(self) -> None:
+        client = FakeClient()
+        agent = make_agent(client, enabled=False)
+        assert agent.ask("10 - 3").text == "10 minus 3 is 7."
+        assert client.plain_prompts == [], "the fast path is not an LLM path"
+
+    def test_a_world_question_still_pays_the_model(self) -> None:
+        client = FakeClient(plain="Paris.")
+        reply = chat_agent(client).ask("what is the capital of France")
+        assert client.plain_prompts, "only arithmetic is intercepted"
+        assert reply.model == "qwen2.5vl:3b"
+
+    def test_a_motion_request_is_not_answered_as_math(self) -> None:
+        """The intent layer, not this module, decides movement is refused."""
+        client = FakeClient(plain="I am not moving right now.")
+        chat_agent(client).ask("move forward 2 meters")
+        assert client.plain_prompts, "a drive ask must not hit the fast path"
+
+    def test_the_fast_answer_is_remembered_like_any_reply(self, tmp_path) -> None:
+        log = ConversationLog(tmp_path / "c.jsonl")
+        agent = chat_agent(FakeClient(), log=log)
+        agent.ask("6 x 7")
+        assert agent.memory.recent()[-1].role == "agent"
+        assert agent.memory.recent()[-1].text == "6 times 7 is 42."
+
+    def test_warming_up_gets_a_cold_load_budget(self) -> None:
+        client = FakeClient()
+        agent = chat_agent(client, warm_up_timeout_s=200.0, chat_timeout_s=75.0)
+        assert agent.warm_up() is True
+        assert client.plain_timeouts and client.plain_timeouts[-1] == 200.0
+
+
+
+class TestChatStreaming:
+    """Sentence-level streaming to the speaker, gated like a finished answer.
+
+    Measured on this board 2026-10-15: warm first token in 0.3-0.7 s but decode
+    at ~4 tok/s, so the first spoken sentence is ready about three times sooner
+    than the whole answer. The catch is that a streamed sentence cannot be
+    un-spoken, so every sentence passes the unsourced-number and promised-motion
+    gates before the caller may speak it.
+    """
+
+    def test_sentences_are_handed_over_as_they_finish(self) -> None:
+        client = FakeClient(stream_fragments=[
+            "Paris is ", "the capital of France. ", "It is lovely ",
+            "in the spring. ", " and never worse"])
+        said: list[str] = []
+        agent = chat_agent(client)
+        reply = agent.ask("what is the capital of france", on_sentence=said.append)
+        assert said == ["Paris is the capital of France.",
+                        "It is lovely in the spring."]
+        assert reply.text == "Paris is the capital of France. It is lovely in the spring."
+        assert reply.degraded is False
+        # The whole-answer path was never paid for.
+        assert client.plain_prompts == []
+
+    def test_at_most_two_sentences_survive_the_stream(self) -> None:
+        client = FakeClient(stream_fragments=[
+            "One. ", "Two. ", "Three. ", "Four. "])
+        said: list[str] = []
+        chat_agent(client).ask("count slowly", on_sentence=said.append)
+        assert said == ["One.", "Two."]
+
+    def test_an_answer_without_a_terminator_is_still_spoken(self) -> None:
+        client = FakeClient(stream_fragments=["four two"])
+        said: list[str] = []
+        reply = chat_agent(client).ask("what is 2 plus 2 minus zero",
+                                       on_sentence=said.append)
+        assert said == ["four two"]
+        assert reply.text == "four two"
+
+    def test_the_base_model_answer_marker_is_never_spoken(self) -> None:
+        client = FakeClient(stream_fragments=["Answer: France."])
+        said: list[str] = []
+        chat_agent(client).ask("capital of france", on_sentence=said.append)
+        assert said == ["France."]
+
+    def test_an_unsourced_number_about_the_robot_falls_back_to_the_whole_path(
+        self,
+    ) -> None:
+        client = FakeClient(
+            stream_fragments=["My battery is 99.9 volts.", "All good."],
+            plain="My battery sensor reports what the board says it says.")
+        said: list[str] = []
+        reply = chat_agent(client).ask("how is my battery", on_sentence=said.append)
+        assert said == []  # nothing speakable passed the gate, nothing was streamed
+        assert len(client.plain_prompts) == 1  # and the whole-answer path retried
+        assert reply.degraded is False
+
+    def test_a_promised_motion_sentence_is_never_streamed(self) -> None:
+        client = FakeClient(
+            stream_fragments=["Driving forward now."],
+            plain="I keep my wheels still for now.")
+        said: list[str] = []
+        chat_agent(client).ask("come here", on_sentence=said.append)
+        assert said == []
+        assert len(client.plain_prompts) == 1
+
+    def test_a_failure_mid_stream_keeps_the_sentences_already_said(self) -> None:
+        class _DropsAfterOne(FakeClient):
+            def generate_stream(self, prompt, model="", system=None,
+                                options=None, timeout_s=None, **kw):
+                self.stream_prompts.append((system or "", prompt))
+
+                def _iter():
+                    yield "France is in Europe. "
+                    raise OllamaClientError("connection reset")
+
+                return _iter()
+
+        client = _DropsAfterOne()
+        said: list[str] = []
+        reply = chat_agent(client).ask("where is france", on_sentence=said.append)
+        assert said == ["France is in Europe."]
+        assert reply.text == "France is in Europe."
+        assert reply.degraded is False
+
+    def test_stream_off_uses_the_whole_answer_path(self) -> None:
+        client = FakeClient(stream_fragments=["Nope. "], plain="Whole answer.")
+        said: list[str] = []
+        reply = chat_agent(client, stream_chat=False).ask(
+            "hello there", on_sentence=said.append)
+        assert said == []
+        assert reply.text == "Whole answer."

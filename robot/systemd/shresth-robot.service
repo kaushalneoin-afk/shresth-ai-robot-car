@@ -8,7 +8,18 @@ Type=simple
 User=krptech
 WorkingDirectory=/home/krptech/piebot
 Environment=PYTHONPATH=/home/krptech/piebot
-Environment=ROBOT_MODE=dev
+# Real backends. The ESP32-S3 shares the bench link over USB-CDC, and
+# /dev/ttyS0 is owned by the Pi's serial console, so the port must be set here.
+# It is pinned to the udev symlink for the Espressif VID:PID
+# (deploy/udev/99-shresth-esp32.rules), because the bare enumeration index
+# moves between /dev/ttyACM0 and /dev/ttyACM1 when the cable is reseated and
+# the unit then crash-loops on `device '/dev/ttyACM0' not present`.
+Environment=ROBOT_MODE=hardware-test
+Environment=PIEBOT_UART_PORT=/dev/esp32
+# The appliance UI is a separate process that cannot open the same serial port,
+# so the runtime publishes status over a Unix socket in the user's runtime dir.
+# Without this the unit would fall back to /tmp and the kiosk would not find it.
+Environment=XDG_RUNTIME_DIR=/run/user/1000
 ExecStart=/usr/bin/python3 -m app.main
 Restart=on-failure
 RestartSec=5

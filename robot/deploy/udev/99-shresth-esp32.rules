@@ -1,0 +1,17 @@
+# Pin the ESP32-S3's USB-CDC link to one name.
+#
+# The chip enumerates as /dev/ttyACM0 or /dev/ttyACM1 depending on what else is
+# on the bus and in what order, so a unit that names the number breaks when the
+# cable is reseated. Measured on the bench 2026-10-14: a USB reconnect moved the
+# ESP32 from ACM0 to ACM1, `check_device('/dev/ttyACM0')` failed, and
+# shresth-robot.service crash-looped 20 times with
+# `HardwareUnavailableError: ESP32 serial link: device '/dev/ttyACM0' not present`.
+#
+# Install:
+#     sudo install -m 644 deploy/udev/99-shresth-esp32.rules /etc/udev/rules.d/
+#     sudo udevadm control --reload && sudo udevadm trigger --subsystem-match=tty
+#     ls -l /dev/esp32        # -> /dev/ttyACM<n>
+#
+# VID 303a / PID 1001 is the Espressif USB JTAG/serial debug unit, confirmed by
+# `lsusb` on this board.
+SUBSYSTEM=="tty", ATTRS{idVendor}=="303a", ATTRS{idProduct}=="1001", SYMLINK+="esp32", MODE="0660", GROUP="dialout"

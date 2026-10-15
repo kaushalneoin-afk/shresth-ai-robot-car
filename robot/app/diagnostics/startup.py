@@ -10,12 +10,21 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from app.config.models import RobotConfig
 from app.core.modes import RobotMode
 from app.diagnostics.health import collect_health
-from app.hardware.factory import HardwareBundle
+
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    # `HardwareBundle` is used in annotations only, and `from __future__ import
+    # annotations` makes those strings, so this stays a lazy import. Importing it
+    # here instead would close a cycle: `import app.hardware` runs its package
+    # init, which loads `app.hardware.factory`, which loads this module's
+    # package init (`app.diagnostics` -> `startup`) while `factory` is still
+    # half-initialised - and that raised ImportError for anyone who imported the
+    # hardware layer first, which is what a bench script does.
+    from app.hardware.factory import HardwareBundle
 
 logger = logging.getLogger("robot.diagnostics.startup")
 

@@ -84,7 +84,15 @@ class BootUI:
         lines.append(f"          {self.step.upper()}...")
         lines.append("")
         for comp in self.components:
-            status = "✓" if comp.ok else ("..." if comp.in_progress else ("✗" if comp.error else "-"))
+            status = (
+                "✓"
+                if comp.ok
+                else "..."
+                if comp.in_progress
+                else "✗"
+                if comp.error
+                else "-"
+            )
             lines.append(f"      {comp.name:<15} {status}")
         lines.append("")
         if self.step == "ready":

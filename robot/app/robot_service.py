@@ -5,7 +5,7 @@ Provides a single interface to the complete robot system with safe boot sequence
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from app.core.modes import RobotMode
@@ -15,7 +15,7 @@ from app.memory import RobotMemory
 from app.missions.engine import MissionEngine
 from app.navigation.knowledge import NavigationKnowledge
 from app.network import NetworkManager
-from app.voice import VoiceOrchestrator, create_mock_orchestrator
+from app.voice import VoiceOrchestrator
 
 logger = logging.getLogger("robot.service")
 
@@ -31,6 +31,7 @@ class RobotService:
     mission_engine: MissionEngine | None = None
     network: NetworkManager | None = None
     voice: VoiceOrchestrator | None = None
+    voice_stages: dict[str, str] = field(default_factory=dict)
     doctor: Doctor | None = None
     _started: bool = False
     _ready: bool = False
@@ -61,7 +62,10 @@ class RobotService:
         self.network = NetworkManager()
 
         logger.info("6. Initializing voice orchestrator...")
-        self.voice = create_mock_orchestrator()
+        from app.voice.hardware import build_voice_orchestrator
+
+        self.voice, self.voice_stages = build_voice_orchestrator(self.runtime.config)
+        logger.info("Voice stages: %s", self.voice_stages)
 
         logger.info("7. Initializing diagnostics...")
         self.doctor = Doctor()
@@ -96,6 +100,9 @@ class RobotService:
             status["network"] = self.network.get_status().to_dict()
         if self.mission_engine:
             status["current_mission"] = self.mission_engine.get_current()[1].value
+        if self.voice:
+            status["voice"] = {"simulated": self.voice.simulated,
+                               "stages": self.voice_stages}
         return status
 
     def run_doctor(self) -> str:

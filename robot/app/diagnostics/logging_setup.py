@@ -23,10 +23,18 @@ _configured: bool = False
 class _LineFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
         ts = datetime.fromtimestamp(record.created, tz=timezone.utc).isoformat()
-        return (
+        line = (
             f"{ts} | {record.levelname:<8} | {record.name} | "
             f"{record.processName}:{record.threadName} | {record.getMessage()}"
         )
+        # Only the JSON formatter used to render `record.exc_info`, so every
+        # `logger.exception(...)` in the default line format lost its traceback:
+        # on 2026-10-13 the live agent failed on each spoken question
+        # ("agent failure; degrading", reason=agent error) and neither the
+        # journal nor `logs/robot.log` said what raised.
+        if record.exc_info:
+            line += "\n" + self.formatException(record.exc_info)
+        return line
 
 
 class _JsonFormatter(logging.Formatter):

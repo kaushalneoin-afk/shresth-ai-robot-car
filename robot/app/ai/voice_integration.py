@@ -6,12 +6,12 @@ Simple orchestrator for end-to-end voice interaction.
 from __future__ import annotations
 
 import logging
-import time
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Callable, Optional
+from typing import Any
 
 from app.ai import AIAgent
-from app.ui.face import AnimatedFace, FaceState
+from app.ui.face import AnimatedFace
 from app.voice import (
     CommandParser,
     Microphone,
@@ -56,7 +56,7 @@ class VoiceAI:
         self.agent = agent
         self.face = face or AnimatedFace()
         self.session = VoiceSession()
-        self.on_response: Optional[Callable[[str, str], None]] = None  # (utterance, response)
+        self.on_response: Callable[[str, str], None] | None = None  # (utterance, response)
 
     def is_ready(self) -> bool:
         """Check if voice AI is ready."""
@@ -69,7 +69,7 @@ class VoiceAI:
             logger.warning("speaker not available")
         return ready
 
-    def listen_once(self, timeout: float = 5.0) -> Optional[str]:
+    def listen_once(self, timeout: float = 5.0) -> str | None:
         """Listen for one utterance."""
         self.session.listening = True
         if self.face:
@@ -93,7 +93,7 @@ class VoiceAI:
             if self.face and self.session.listening is False and self.state_idle():
                 pass
 
-    def process_utterance(self, text: str) -> Optional[str]:
+    def process_utterance(self, text: str) -> str | None:
         """Process utterance through AI agent."""
         if not text or not self.agent:
             return None

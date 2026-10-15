@@ -8,6 +8,13 @@ robot_name: SHRESTH AI
 vendor: NKSTECH
 brand_tagline: "AI-powered by NKSTECH"
 
+# Operator's declaration about the drive system, enforced at boot: when false
+# the safety gate is left DISARMED (nothing can put duty on the wire) and the
+# voice loop answers movement requests by saying the robot is not ready. Keep
+# it true for any robot that is meant to drive; set it false only while the
+# chassis is unverified. See app/main.py `_apply_motion_readiness()`.
+motion_ready: true
+
 logging:
   level: INFO
   log_dir: logs
@@ -71,6 +78,11 @@ esp32:
   heartbeat_timeout_s: 2.0
   rx_timeout_s: 0.5
   retries: 3
+  # Opening /dev/ttyACM0 resets the ESP32, so it boots after the Pi is already
+  # ticking. The heartbeat watchdog starts at first contact (or after this
+  # window), not at process start - arming earlier measured a false E-STOP on
+  # every single boot.
+  link_boot_grace_s: 5.0
 
 commands:
   default_timeout_s: 10.0
@@ -153,6 +165,88 @@ navigation:
   sensor_max_age_s: 1.0
   scan_interval_s: 0.15
   route_idle_ms: 50
+# Appliance UI / boot screen (app.ui). The touchscreen is a read-only observer
+# of the robot process: it never opens the serial port, so these intervals only
+# bound polling cost. The safety watchdog keeps its own tighter cadence and is
+# unaffected by anything here.
+ui:
+  enabled: true
+  status_socket_enabled: true
+  # Blank -> $XDG_RUNTIME_DIR/shresth-status.sock (falls back to /tmp).
+  status_socket_path: ""
+  snapshot_interval_s: 0.5
+  # ESP32 PING + telemetry register poll. Skipped while the heartbeat is
+  # already failing, so a dead link cannot slow the loop that e-stops it.
+  status_read_interval_s: 2.0
+  # ALSA / camera / Ollama re-probe cadence (never serial, never safety).
+  slow_probe_interval_s: 10.0
+  mic_probe_enabled: true
+  # Blank -> record from the FIRST capture device only. Do not enumerate all
+  # of them: on this robot card 4 is the webcam's microphone, and capturing it
+  # while libcamera streams the same USB device wedged the Pi (2026-10-12).
+  # Pin it explicitly once the bench mic's card number is fixed in hardware.
+  mic_device: ""
+  fullscreen: true
+  width: 1024
+  height: 600
+
+# Voice pipeline (app.voice): microphone -> STT -> command chain -> TTS -> speaker.
+#
+# Nothing here can move a motor. Spoken text enters the same validated command
+# chain as every other surface, and the listener runs on its own thread so a
+# hung microphone can never delay the serial heartbeat.
+voice:
+  enabled: true
+  sample_rate: 16000
+  channels: 1
+  # Blank -> the FIRST ALSA capture device (the USB microphone on this board).
+  # Never record every device: card 4 is the webcam's microphone and capturing
+  # it while libcamera streams the same USB device wedged the Pi (2026-10-12).
+  mic_device: ""
+  mic_duration_s: 3.0
+  # Capture follows the utterance instead of taking a blind mic_duration_s
+  # slice. Measured on this bench 2026-10-13 with the fixed window: four of five
+  # spoken questions reached Vosk as fragments ("the to", "just this", "so you
+  # right"), which no matcher can place. With this on, the microphone listens
+  # until something crosses mic_silence_rms, keeps half a second of lead-in so
+  # the first syllable survives, and stops mic_tail_silence_s after the voice
+  # ends or mic_max_utterance_s in.
+  mic_wait_for_speech: true
+  mic_max_utterance_s: 6.0
+  mic_tail_silence_s: 0.7
+  # RMS floor for "someone is talking". Measured on this bench 2026-10-16 with
+  # the real pipeline (plughw:3,0, 2 s capture, nothing playing): the room floor
+  # is 555-624, and a question played on the speaker reaches 9685. The old 400
+  # sat BELOW the floor, so the gate never saw an utterance end and all four
+  # turns of the first real-audio run burned the whole window (capture_s 6.03);
+  # at 1200 the same utterances end at 2.0-3.3 s. Four rounds per setting,
+  # counting the transcripts that matched the played question exactly: 1200 gave
+  # 5 of 8, 400 gave 2 of 8, and 900 with a 1.0 s tail gave 1 of 4 (its quiet
+  # tails came back as "what is either"), so 1200 keeps the original 0.7 s tail.
+  # Recognition still varies between identical rounds - re-measure per room,
+  # never guess.
+  mic_silence_rms: 1200.0
+  # The 3.5 mm jack (bcm2835 Headphones), not the first ALSA output: the first
+  # is HDMI and the HDMI display on this bench carries no speaker. Bench proof
+  # 2026-10-12: `aplay -D plughw:2,0` accepted 136 kB of espeak-ng audio in
+  # 3.1 s. That proves the device took the samples, NOT that sound came out -
+  # audibility still needs a human ear.
+  speaker_device: "plughw:2,0"
+  volume: 0.8
+  # "none" keeps a stage honestly disabled instead of silently mocking it.
+  stt_engine: vosk
+  stt_model_path: "~/piebot/models/vosk-model-small-en-us-0.15"
+  tts_engine: espeak
+  tts_voice: "en-in"
+  tts_words_per_minute: 150
+  wake_word: "shresth"
+  # Extra transcripts that also count as the wake word, exactly as the
+  # recogniser prints them. Fill these from the `voice heard:` journal lines on
+  # the bench - never from a guess about how the name might come out.
+  wake_aliases: []
+  # Bound every blocking audio call; a dead device must not hold anything.
+  timeout_s: 10.0
+
 # Local LLM agent (Phase 6). ADVISORY ONLY.
 #
 # The agent reads robot state, explains it, and REQUESTS missions/navigation. It
@@ -168,19 +262,49 @@ llm:
   enabled: false
   base_url: "http://localhost:11434"
 
-  # qwen2.5vl:3b is a single vision+text model, chosen for the Pi 4 (3.8 GB RAM,
-  # ~2.8 GB free). One resident model instead of a text+vision pair that would
-  # thrash and swap. Pulled on the Pi with: ollama pull qwen2.5vl:3b
-  model: "qwen2.5vl:3b"
-  vision_model: ""              # blank = reuse `model`
+  # qwen2.5:0.5b-instruct won the on-board benchmark 2026-10-15 (same
+  # three-question set, cold and warm, against llama3.2:1b): warm TTFT 0.3-0.7 s
+  # and ~4 tok/s decode versus 1.2-2.0 s and 1.4-1.5 tok/s, a correct
+  # "17 + 27 = 44" where llama3.2:1b answered 144, and ~2.8 GB still available
+  # with it resident. The tag is provided on the Pi by
+  #   ollama pull qwen2.5:0.5b-instruct   (or `ollama cp qwen2.5:0.5b ...` for
+  # the same weights under the spec name).
+  # This model answers every text turn; moondream never receives a text-only
+  # request, and a failed text turn degrades to the deterministic rules rather
+  # than falling back to the vision model.
+  model: "qwen2.5:0.5b-instruct"
+  vision_model: "moondream"     # used only when a question needs a look
 
-  # A Pi 4 running a 3B VLM needs seconds per reply. Anything slower is not
-  # useful for a conversational robot, so a slow model degrades rather than
-  # stalling the runtime tick loop.
-  request_timeout_s: 20.0
-  total_timeout_s: 30.0
+  # Budgets measured on this robot's own Pi 4B (2026-10-13, scripts/llm_probe.py,
+  # with the robot service + libcamera + vosk running): qwen2.5vl:3b took 152 s
+  # wall for a 60-token text reply - 94 s to load, 8.5 s to prefill 31 prompt
+  # tokens, 49 s to decode (~0.8 tok/s). A tight timeout does not make the robot
+  # faster, it only guarantees that every answer degrades before it lands, so
+  # these bounds sit above the measured cost. Inference happens on the AI worker
+  # thread, never on the loop that owns /dev/ttyACM0.
+  request_timeout_s: 150.0
+  total_timeout_s: 240.0
   availability_timeout_s: 3.0
   max_tool_rounds: 4
+
+  # Decoding is what costs, so a turn is bounded in tokens: 120 is two short
+  # sentences (~2.5 minutes at the measured rate), not a ramble. `num_ctx` is set
+  # rather than defaulted because the KV cache scales with it and the Pi shares
+  # its 3.8 GB with libcamera and vosk.
+  reply_max_tokens: 120
+  num_ctx: 2048
+
+  # How long Ollama keeps each model resident after answering, sent per request.
+  # A load costs about 90 s on this board and a resident model about 1.3 GB of
+  # its 3.8 GB, so the model behind every spoken question stays hot and the
+  # vision model is handed its RAM back right after a look.
+  keep_alive: "60m"
+  vision_keep_alive: "10s"
+
+  # `search_web` is the one tool that leaves the machine, so it is off by default:
+  # the robot is local-first and an outbound query is an operator decision.
+  web_search_enabled: false
+  search_timeout_s: 8.0
 
   # Bounded history and a capped on-disk log. Secrets are redacted by key name
   # and no camera frames or images are ever written.
@@ -188,9 +312,35 @@ llm:
   max_log_bytes: 2000000
   log_conversations: true
 
-  # `analyze_scene` runs a VLM pass over one frame. Slow on a Pi 4, so opt-in.
+  # `analyze_scene` runs a VLM pass over one frame. A frame is far more expensive
+  # to prefill than a sentence of text, so a look gets the same order of budget as
+  # a text turn. Opt-in because it is the slowest thing the robot can do.
   vision_enabled: false
-  vision_timeout_s: 60.0
+  # Measured on this board 2026-10-15/16 with the real camera: a look takes
+  # 320-406 s, split as ~37-67 s model load, ~290-320 s prefill, ~44 s decode.
+  # The prefill is the vision tower over 746 image tokens and is paid per NEW
+  # frame (the same frame again preffills in 0.6 s from the embedding cache), so
+  # neither keeping the model resident nor shrinking the image moves it. The
+  # budget must sit above the measured worst case or every look is discarded at
+  # the deadline.
+  vision_timeout_s: 480.0
+  # A spoken scene answer is one short sentence. Every extra token here is ~1.2 s
+  # of the operator waiting (measured 0.8 tok/s on the Pi 4B).
+  vision_max_tokens: 90
+  # Longest edge of the frame sent to the model. This decides whether a look is
+  # possible on a Pi 4B at all: measured 2026-10-13, a 512 px frame made the
+  # prompt 1143 tokens and the board prefills a 3B model at ~4 tok/s, so an
+  # answer could not start before ~285 s - and llama-server was OOM-killed
+  # loading the vision projector next to the robot service. Fewer pixels means
+  # fewer vision tokens, a smaller KV cache, and a faster first token.
+  vision_max_side: 384
+  # Ask for the JSON contract (answer + count + boxes) or for one plain sentence.
+  # True is what `follow_person` needs, and it is what qwen2.5vl:3b answers.
+  # Measured on the Pi 2026-10-13: moondream - the only vision model small
+  # enough to load on a 4 GB board - returned nothing at all to the JSON request
+  # and answered the same frame correctly when asked as "<image>\n<question>",
+  # so a small-model deployment sets this false and gives up the person count.
+  vision_structured_output: true
 
   # "degraded" = when Ollama is missing/slow/erroring, the deterministic
   # rule-based path (app.ai.intent) still answers and the robot stays usable.

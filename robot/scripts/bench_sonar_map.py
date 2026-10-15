@@ -105,8 +105,10 @@ def main() -> int:
         # cadence. One tick per cycle was NOT enough: main.tick() only sends a
         # heartbeat every `heartbeat_interval_s / tick_s` ticks, so a 0.5 s
         # period fed it every ~5 s and starved the 2.0 s esp32-heartbeat
-        # watchdog (it fired at ~cycle 5). That was a harness artifact, not a
-        # Pi/ESP32 link fault.
+        # watchdog (it fired at ~cycle 5). That was a harness bug. It was not
+        # the whole story: opening the port also resets the ESP32 (see
+        # HARDWARE_BASELINE.md, session 2026-10-12), which `SerialLink
+        # .wait_ready()` now absorbs.
         _pump(runtime, args.period_s)
 
     print("STATE_COUNTS", states)

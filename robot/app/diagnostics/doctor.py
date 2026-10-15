@@ -10,7 +10,10 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
-import psutil
+try:
+    import psutil
+except ImportError:  # optional: the metrics below degrade to WARNING without it
+    psutil = None
 
 from app.config.loader import load_hardware_config, load_robot_config
 
@@ -73,19 +76,12 @@ class Doctor:
             return "WARNING"
         return "PASS"
 
-    def run(self) -> DoctorReport:
-        self.checks.clear()
-
-        # System info
-        try:
-            self.add_check(
-                "System",
-                "PASS",
-                f"{platform.system()} {platform.release()} {platform.machine()}",
-                f"Python {sys.version}",
-            )
-        except Exception as e:
-            self.add_check("System", "FAIL", str(e))
+    def _check_system_resources(self) -> None:
+        """Host metrics via psutil; each degrades to WARNING when unavailable."""
+        if psutil is None:
+            for name in ("Disk Space", "Memory", "CPU", "Temperature"):
+                self.add_check(name, "WARNING", "psutil not installed; metric unavailable")
+            return
 
         # Disk space
         try:
@@ -179,6 +175,22 @@ class Doctor:
         except Exception:
             self.add_check("Temperature", "PASS", "Temperature monitoring unavailable")
 
+    def run(self) -> DoctorReport:
+        self.checks.clear()
+
+        # System info
+        try:
+            self.add_check(
+                "System",
+                "PASS",
+                f"{platform.system()} {platform.release()} {platform.machine()}",
+                f"Python {sys.version}",
+            )
+        except Exception as e:
+            self.add_check("System", "FAIL", str(e))
+
+        self._check_system_resources()
+
         # Network
         try:
             from app.network import NetworkManager
@@ -201,12 +213,12 @@ class Doctor:
         # Config
         try:
             cfg = load_robot_config()
-            hw = load_hardware_config("configs/hardware.yaml")
+            hw = load_hardware_config()
             self.add_check(
                 "Configuration",
                 "PASS",
                 f"Loaded {cfg.robot_name}",
-                "Configs valid",
+                f"Configs valid; esp32 port {hw.controller.uart_port}",
             )
         except Exception as e:
             self.add_check("Configuration", "FAIL", str(e))

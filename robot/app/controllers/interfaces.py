@@ -61,7 +61,28 @@ class MotorController(Controller):
         raise NotImplementedError
 
     @abstractmethod
+    def clear_estop(self, source: str = "operator") -> bool:
+        """Re-arm the gate after an operator-verified e-stop recovery.
+
+        Only ever called once the ESP32 has accepted a RESET frame and reported
+        no live fault, so this can never arm a robot the chassis is still
+        holding. It is an operator action; no AI surface reaches it.
+        """
+        raise NotImplementedError
+
+    @abstractmethod
     def gate_state(self) -> GateState:
+        raise NotImplementedError
+
+    @abstractmethod
+    def disarm(self, reason: str) -> None:
+        """Put the safety gate back to DISARMED without latching an e-stop.
+
+        The opposite of the guarded `clear_estop`: it can only take authority
+        away, never grant it. Used when the operator declares the drive system
+        not ready, so the robot genuinely cannot move rather than merely
+        choosing not to.
+        """
         raise NotImplementedError
 
     @abstractmethod

@@ -97,6 +97,10 @@ def _apply_llm_env_overrides(data: dict) -> dict:
         ("PIEBOT_LLM_BASE_URL", "base_url"),
         ("PIEBOT_LLM_MODEL", "model"),
         ("PIEBOT_LLM_VISION_MODEL", "vision_model"),
+        # Which model is allowed to sit on the RAM, and for how long, is exactly
+        # what a residency bench changes between runs.
+        ("PIEBOT_LLM_KEEP_ALIVE", "keep_alive"),
+        ("PIEBOT_LLM_VISION_KEEP_ALIVE", "vision_keep_alive"),
     ):
         value = os.environ.get(env_key)
         if value:
@@ -105,6 +109,10 @@ def _apply_llm_env_overrides(data: dict) -> dict:
     for env_key, field_name in (
         ("PIEBOT_LLM_TIMEOUT_S", "request_timeout_s"),
         ("PIEBOT_LLM_TOTAL_TIMEOUT_S", "total_timeout_s"),
+        # A look is the slowest thing the robot can do, and which model is being
+        # bench-tested changes per run. Without this override the measurement is
+        # cut off by the deployed budget and the real cost stays unknown.
+        ("PIEBOT_LLM_VISION_TIMEOUT_S", "vision_timeout_s"),
     ):
         raw = os.environ.get(env_key)
         if raw:

@@ -13,13 +13,14 @@ from app.safety.models import LinearAngular
 
 
 def _front_clear(scan: UltrasonicScan, clearance_cm: float) -> bool:
+    """Unknown is never clear: a missing/failed front reading refuses forward."""
     clearance = scan.front_clearance_cm()
-    return clearance is None or clearance >= clearance_cm
+    return clearance is not None and clearance >= clearance_cm
 
 
 def _rear_clear(scan: UltrasonicScan, clearance_cm: float) -> bool:
     clearance = scan.rear_clearance_cm()
-    return clearance is None or clearance >= clearance_cm
+    return clearance is not None and clearance >= clearance_cm
 
 
 def choose_avoid_action(

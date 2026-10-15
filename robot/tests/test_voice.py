@@ -115,6 +115,23 @@ def test_command_parsing_move():
     assert cmd.needs_confirmation
 
 
+def test_command_parsing_unrecognised_speech_is_a_question():
+    # The fallback branch used to name CommandKind.TEXT, which does not exist,
+    # so any sentence the parser did not know raised instead of degrading.
+    parser = CommandParser()
+    cmd = parser.parse("what a lovely day it is")
+    assert cmd is not None
+    assert cmd.kind == CommandKind.QUERY
+    assert not cmd.dangerous
+
+
+def test_orchestrator_parse_command_never_raises():
+    orch = create_mock_orchestrator()
+    cmd = orch.parse_command("banana teleport")
+    assert cmd is not None
+    assert cmd.kind == CommandKind.QUERY
+
+
 def test_command_parsing_dangerous_requires_confirmation():
     parser = CommandParser()
     cmd = parser.parse("follow me")

@@ -131,8 +131,14 @@ class SimMotorController(MotorController):
     def emergency_stop(self, source: str, reason: str) -> None:
         self.service.emergency_stop(source, reason)
 
+    def clear_estop(self, source: str = "operator") -> bool:
+        return self.service.clear_estop(source)
+
     def gate_state(self) -> GateState:
         return self.service.gate.state
+
+    def disarm(self, reason: str) -> None:
+        self.service.gate.disarm(reason)
 
     def last_decision(self) -> GateDecision | None:
         return self._last_decision

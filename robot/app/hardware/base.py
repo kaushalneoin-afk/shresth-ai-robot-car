@@ -48,13 +48,21 @@ class UltrasonicScan:
         return None if sample is None else sample.distance_cm
 
     def front_clearance_cm(self) -> float | None:
+        """Minimum front distance, or None when ANY front channel is unknown.
+
+        A dead/timeout channel is an unknown hazard, not clear space: returning
+        the min of only the surviving channels would report "clear" while the
+        robot is blind on that flank, and would disagree with the ESP32, which
+        holds the motors unless every sonar reads valid.
+        """
         vals = [
             self.distance("front_left"),
             self.distance("front_center"),
             self.distance("front_right"),
         ]
-        present = [v for v in vals if v is not None]
-        return min(present) if present else None
+        if any(v is None for v in vals):
+            return None
+        return min(v for v in vals if v is not None)
 
     def rear_clearance_cm(self) -> float | None:
         return self.distance("rear")

@@ -51,7 +51,7 @@ class TestMissionQueue:
         eng.enqueue(eng.create_mission("m2", MissionType.PATROL))
         try:
             eng.enqueue(eng.create_mission("m3", MissionType.PATROL))
-            assert False
+            raise AssertionError("queue accepted a third mission")
         except RuntimeError:
             pass
 
@@ -99,7 +99,6 @@ class TestMissionExecution:
 
     def test_pause_resume(self):
         eng = MissionEngine()
-        m = eng.create_mission("test", MissionType.PATROL)
         # Pause before executing in practice - just test state changes
         eng.pause()
         assert eng.state == MissionState.PAUSED

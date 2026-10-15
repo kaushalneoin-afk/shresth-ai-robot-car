@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sys
+
 import pytest
 
 from app.config.loader import load_hardware_config
@@ -32,6 +34,10 @@ class TestFactory:
         bundle = build_hardware(config, _hardware_config())
         assert bundle.simulated is True
 
+    @pytest.mark.skipif(
+        sys.platform.startswith("linux"),
+        reason="asserts the off-Pi refusal; on a real Pi the guard must not fire",
+    )
     def test_hardware_test_refuses_without_bundle(self) -> None:
         config = RobotConfig(mode="hardware-test")
         with pytest.raises(HardwareUnavailableError):
@@ -83,3 +89,58 @@ class TestMockBackends:
         assert frame["source"] == "simulated"
         assert frame["width"] == 640
         assert "SIMULATED" in frame["note"]
+
+
+class TestBackendSummaryIsTruthful:
+    """The boot line is what a reviewer reads to decide what is real.
+
+    `HardwareBundle.__str__` used to print `camera=sim` for any attached camera
+    - the ternary asked "is there a camera", not "is it a mock". On the
+    2026-10-13 bench it logged `camera=sim` while ov5647 and the USB camera were
+    both delivering real frames, so the honest line of that session read as if
+    the views were fake.
+    """
+
+    def test_a_simulated_bundle_says_so_for_every_backend(self) -> None:
+        bundle = build_hardware(RobotConfig(mode="dev"), _hardware_config())
+        summary = str(bundle)
+        assert "kind=simulated" in summary
+        assert "camera=MockCamera" in summary
+        assert "camera=sim" not in summary
+
+    def test_a_real_camera_is_never_summarised_as_sim(self) -> None:
+        from app.hardware.factory import HardwareBundle
+
+        class _RealCamera:
+            def grab(self) -> dict:
+                return {"ok": True, "source": "real"}
+
+            def close(self) -> None:
+                return None
+
+        bundle = HardwareBundle(
+            motors=MockMotorDriver(),
+            ultrasonic=MockUltrasonicArray(),
+            battery=MockBatteryMonitor(voltage_mv=7_800),
+            camera=_RealCamera(),
+            simulated=False,
+            names={"motors": "Esp32MotorDriver", "ultrasonic": "RealUltrasonic",
+                   "battery": "RealBatteryMonitor", "camera": "RealCamera"},
+        )
+        assert str(bundle) == ("kind=real motors=Esp32MotorDriver "
+                               "ultrasonic=RealUltrasonic battery=RealBatteryMonitor "
+                               "camera=RealCamera")
+
+    def test_a_missing_camera_is_reported_as_off_not_sim(self) -> None:
+        from app.hardware.factory import HardwareBundle
+
+        bundle = HardwareBundle(
+            motors=MockMotorDriver(),
+            ultrasonic=MockUltrasonicArray(),
+            battery=MockBatteryMonitor(voltage_mv=7_800),
+            camera=None,
+            simulated=False,
+            names={"motors": "Esp32MotorDriver", "ultrasonic": "RealUltrasonic",
+                   "battery": "RealBatteryMonitor", "camera": "off"},
+        )
+        assert "camera=off" in str(bundle)

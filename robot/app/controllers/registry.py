@@ -189,6 +189,7 @@ def _real_controllers(
 
     from app.controllers.real import (
         RealBatteryMonitorController,
+        RealCameraController,
         RealEsp32Controller,
         RealMotorController,
         RealUltrasonicController,
@@ -232,6 +233,7 @@ def _real_controllers(
     motor = RealMotorController(config, service, context_provider=_context)
     ultrasonic = RealUltrasonicController(hardware.ultrasonic)
     battery = RealBatteryMonitorController(hardware.battery, config)
+    camera = RealCameraController(hardware.camera) if hardware.camera else None
     navigation = SimNavigationController(config, motor, ultrasonic)
 
     from app.ai.intent import DEFAULT_INTENT_PROCESSOR
@@ -248,7 +250,7 @@ def _real_controllers(
         motors=motor,
         ultrasonic=ultrasonic,
         battery=battery,
-        camera=None,
+        camera=camera,
         audio=SimAudioController(),
         display=SimDisplayController(),
         esp32=esp32,

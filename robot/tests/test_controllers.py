@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -59,6 +60,10 @@ class TestRegistryComposition:
         assert all(controller.simulated for controller in registry._controllers)
         registry.stop()
 
+    @pytest.mark.skipif(
+        sys.platform.startswith("linux"),
+        reason="asserts the off-Pi refusal; on a real Pi the guard must not fire",
+    )
     def test_hardware_mode_refuses_on_non_linux(self, tmp_path: Path) -> None:
         config = load_robot_config()
         config.mode = "hardware-test"

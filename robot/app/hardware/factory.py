@@ -54,11 +54,16 @@ class HardwareBundle:
 
     def __str__(self) -> str:  # pragmatic summary string
         kind = "simulated" if self.simulated else "real"
-        cam = "sim" if self.camera else "off"
+        # The camera used to be reported as "sim" whenever one was attached,
+        # because that is what the ternary said - not because the backend was a
+        # mock. On the 2026-10-13 bench the boot line printed `camera=sim` while
+        # ov5647 and the USB camera were both delivering real frames, which reads
+        # as "those views are fake" in exactly the log a reviewer checks first.
+        # Every field now names the backend that is actually wired.
         return (
             f"kind={kind} motors={self.names['motors']} "
             f"ultrasonic={self.names['ultrasonic']} battery={self.names['battery']} "
-            f"camera={cam}"
+            f"camera={self.names.get('camera', 'off')}"
         )
 
 
@@ -95,6 +100,7 @@ def _build_real(config: RobotConfig, hw: HardwareConfig) -> HardwareBundle:
         BATTERY_SETTLE_S,
         Esp32MotorDriver,
         RealBatteryMonitor,
+        RealCamera,
         RealUltrasonic,
     )
 
@@ -118,18 +124,22 @@ def _build_real(config: RobotConfig, hw: HardwareConfig) -> HardwareBundle:
     motors = Esp32MotorDriver(link)
     ultrasonic = RealUltrasonic(link)
     battery = RealBatteryMonitor(link)
+    # Cameras are perception only (AGENTS.md): a camera that cannot open must
+    # never stop the robot from booting, so this is lazy and failure is reported
+    # as a frame-level error rather than raised here.
+    camera = RealCamera(config.vision, mode=config.mode) if config.vision.enabled else None
     return HardwareBundle(
         motors=motors,
         ultrasonic=ultrasonic,
         battery=battery,
-        camera=None,
+        camera=camera,
         simulated=False,
         link=link,
         names={
             "motors": "Esp32MotorDriver",
             "ultrasonic": "RealUltrasonic",
             "battery": "RealBatteryMonitor",
-            "camera": "off",
+            "camera": "RealCamera" if camera else "off",
         },
     )
 

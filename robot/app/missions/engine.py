@@ -203,7 +203,9 @@ class MissionEngine:
     def get_result(self, mission_id: str) -> MissionResult | None:
         return self._results.get(mission_id)
 
-    def _default_executor(self, mission: MissionDefinition, context: dict[str, Any]) -> dict[str, Any]:
+    def _default_executor(
+        self, mission: MissionDefinition, context: dict[str, Any]
+    ) -> dict[str, Any]:
         if self._executor:
             return self._executor(mission, context)
         # Simulated execution - just return success
@@ -215,7 +217,12 @@ class MissionEngine:
             return self._recovery(mission, error)
         return True  # Default recovery attempt allowed
 
-    def _complete_current(self, final_state: MissionState, error: str | None = None, result_data: dict[str, Any] | None = None) -> None:
+    def _complete_current(
+        self,
+        final_state: MissionState,
+        error: str | None = None,
+        result_data: dict[str, Any] | None = None,
+    ) -> None:
         if not self.current_mission_id or not self.current_mission:
             return
         ended_at = time.time()

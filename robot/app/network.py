@@ -146,7 +146,10 @@ class NetworkManager:
     def request_password(self, ssid: str) -> str:
         """Request password for selected network via secure channel."""
         # Password stored only in memory, never logged
-        return f"Please enter the password for Wi-Fi network '{ssid}'. This will be handled securely."
+        return (
+            f"Please enter the password for Wi-Fi network '{ssid}'. "
+            "This will be handled securely."
+        )
 
     def connect(self, ssid: str, password: str) -> bool:
         """Connect to Wi-Fi network. Password never persisted to disk."""

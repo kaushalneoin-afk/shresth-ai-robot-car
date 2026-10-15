@@ -39,17 +39,31 @@ class RobotState(str, Enum):
 
 
 _TRANSITIONS: dict[RobotState, frozenset[RobotState]] = {
+    # Every pre-READY state may latch ESTOP directly: an e-stop (physical,
+    # watchdog, or touchscreen) has the highest priority in the chain and must
+    # be representable even before boot finished. Refusing it would mean the
+    # machine reports BOOTING while the motors are braked.
     RobotState.BOOTING: frozenset(
-        {RobotState.INITIALIZING, RobotState.READY, RobotState.FAULT, RobotState.SHUTDOWN, RobotState.SYSTEM_READY}
+        {
+            RobotState.INITIALIZING,
+            RobotState.READY,
+            RobotState.ESTOP,
+            RobotState.FAULT,
+            RobotState.SHUTDOWN,
+            RobotState.SYSTEM_READY,
+        }
     ),
     RobotState.INITIALIZING: frozenset(
-        {RobotState.SAFETY_CHECK, RobotState.FAULT, RobotState.SHUTDOWN}
+        {RobotState.SAFETY_CHECK, RobotState.ESTOP, RobotState.FAULT,
+         RobotState.SHUTDOWN}
     ),
     RobotState.SAFETY_CHECK: frozenset(
-        {RobotState.HARDWARE_CHECK, RobotState.FAULT, RobotState.SHUTDOWN}
+        {RobotState.HARDWARE_CHECK, RobotState.ESTOP, RobotState.FAULT,
+         RobotState.SHUTDOWN}
     ),
     RobotState.HARDWARE_CHECK: frozenset(
-        {RobotState.SYSTEM_READY, RobotState.FAULT, RobotState.SHUTDOWN}
+        {RobotState.SYSTEM_READY, RobotState.ESTOP, RobotState.FAULT,
+         RobotState.SHUTDOWN}
     ),
     RobotState.SYSTEM_READY: frozenset(
         {RobotState.AI_READY, RobotState.FULL_READY, RobotState.READY,

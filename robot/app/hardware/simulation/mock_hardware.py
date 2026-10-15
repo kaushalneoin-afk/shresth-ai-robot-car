@@ -112,18 +112,37 @@ class MockBatteryMonitor(BatteryMonitor):
 
 
 class MockCamera(Camera):
-    """No camera. Returns a well-labelled simulated frame placeholder."""
+    """No camera. Returns a synthetic, clearly-labelled frame.
+
+    Pixels rather than `data: None` because the description path needs something
+    to encode, and a simulated robot that answers "I have no frame" is testing a
+    code path the real robot never takes. The frame is deterministic, carries
+    `source: simulated` in every dict, and no caller may present it as a capture.
+    """
 
     def __init__(self, width: int = 1280, height: int = 720) -> None:
         self.width, self.height = width, height
+
+    def _pattern(self):
+        import numpy as np
+
+        x = np.linspace(0.0, 1.0, self.width, dtype=np.float32)[None, :]
+        y = np.linspace(0.0, 1.0, self.height, dtype=np.float32)[:, None]
+        wave = (np.sin(x * 12.0) * np.cos(y * 8.0) + 1.0) * 0.5
+        gray = (32.0 + 180.0 * wave).astype(np.uint8)
+        array = np.repeat(gray[..., None], 3, axis=2)
+        # A bright square so a simulated detector has a stable target to find.
+        array[self.height // 3:self.height // 2, self.width // 3:self.width // 2] = 255
+        return array
 
     def grab(self) -> dict:
         return {
             "ok": True,
             "width": self.width,
             "height": self.height,
-            "data": None,
+            "data": self._pattern(),
             "source": "simulated",
+            "simulated": True,
             "note": "SIMULATED frame; real capture requires hardware-test mode",
         }
 

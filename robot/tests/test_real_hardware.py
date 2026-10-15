@@ -7,6 +7,8 @@ REFUSES to build on a non-Linux host (no pin/device access from dev).
 
 from __future__ import annotations
 
+import sys
+
 import pytest
 
 from app.communication.link import Esp32LinkClient, SimulatedEsp32
@@ -92,6 +94,29 @@ class TestRealUltrasonic:
         assert scan.distance("front_right") is None
         assert scan.distance("rear") is None
 
+    def test_dead_front_channel_makes_clearance_unknown(self) -> None:
+        """A blind flank is an unknown hazard, so forward must be refused."""
+        link = _real_link()
+        link.link.ultrasonic_cm = {
+            "front_left": 190.0,
+            "front_center": 200.0,
+            "rear": 150.0,
+        }
+        scan = RealUltrasonic(link).scan()
+        assert scan.distance("front_right") is None
+        assert scan.front_clearance_cm() is None
+
+    def test_all_front_channels_required_for_a_numeric_clearance(self) -> None:
+        link = _real_link()
+        link.link.ultrasonic_cm = {
+            "front_left": 190.0,
+            "front_center": 200.0,
+            "front_right": 210.0,
+            "rear": 150.0,
+        }
+        scan = RealUltrasonic(link).scan()
+        assert scan.front_clearance_cm() == 190.0
+
 
 class TestRealBatteryMonitor:
     def test_reads_real_voltage(self) -> None:
@@ -113,11 +138,19 @@ class TestRealBatteryMonitor:
 
 
 class TestHardwareTestGuards:
+    @pytest.mark.skipif(
+        sys.platform.startswith("linux"),
+        reason="asserts the off-Pi refusal; on a real Pi the guard must not fire",
+    )
     def test_factory_real_refuses_on_non_linux(self) -> None:
         config = RobotConfig(mode="hardware-test")
         with pytest.raises(HardwareUnavailableError):
             build_hardware(config, load_hardware_config())
 
+    @pytest.mark.skipif(
+        sys.platform.startswith("linux"),
+        reason="asserts the off-Pi refusal; on a real Pi the guard must not fire",
+    )
     def test_registry_real_refuses_on_non_linux(self, tmp_path) -> None:
         config = RobotConfig(mode="hardware-test")
         bundle = object()  # never touched: the host guard fires first

@@ -75,6 +75,17 @@ class Microphone(ABC):
         """Record audio bytes. Returns empty bytes on timeout/error."""
         raise NotImplementedError
 
+    def record_gated(self, *, max_s: float = 6.0, silence_s: float = 0.7,
+                     threshold: float = 400.0, timeout: float = 5.0) -> bytes:
+        """Capture one utterance: wait for speech, stop when it ends.
+
+        The default is the honest fallback for a backend that cannot stream -
+        take a blind window, exactly as `record()` does. A real microphone
+        overrides this, because a fixed window cuts a spoken question in half
+        and no matcher can recover from that.
+        """
+        return self.record(timeout=timeout)
+
 
 class Speaker(ABC):
     """Speaker interface."""
@@ -102,6 +113,13 @@ class Speaker(ABC):
         """Get current volume."""
         return self._volume
 
+    def stop(self) -> None:  # noqa: B027 - deliberate no-op default
+        """Stop any playback in progress. Default: nothing to stop.
+
+        Backends that play synchronously in-process (mocks) have no separate
+        output to interrupt; real backends override this to kill the player.
+        """
+
 
 class SpeechToText(ABC):
     """Speech-to-text interface."""
@@ -113,6 +131,10 @@ class SpeechToText(ABC):
         """Transcribe audio bytes to text. Raises on failure."""
         raise NotImplementedError
 
+    def is_available(self) -> bool:
+        """Whether this backend can really transcribe right now."""
+        return not self.simulated
+
 
 class TextToSpeech(ABC):
     """Text-to-speech interface."""
@@ -123,6 +145,10 @@ class TextToSpeech(ABC):
     def synthesize(self, text: str) -> bytes:
         """Synthesize text to audio bytes. Returns empty on failure."""
         raise NotImplementedError
+
+    def is_available(self) -> bool:
+        """Whether this backend can really synthesize right now."""
+        return not self.simulated
 
 
 @dataclass
@@ -336,9 +362,11 @@ class CommandParser:
                 needs_confirmation=True,
             )
 
-        # Try to infer general command - treat as text query
+        # Try to infer general command - anything unrecognised is a question,
+        # never an action. CommandKind has no TEXT member, and inventing one
+        # would give speech a path into the validator it has no business with.
         return VoiceCommand(
-            kind=CommandKind.TEXT,
+            kind=CommandKind.QUERY,
             text=norm,
             original=original,
             dangerous=False,
@@ -423,10 +451,22 @@ class VoiceOrchestrator:
     timeout_s: float = 5.0
     listen_timeout_s: float = 5.0
     confirmation_timeout_s: float = 5.0
+    # Energy-gated capture (see Microphone.record_gated). Off by default so a
+    # backend that cannot stream is never asked to; the hardware builder turns
+    # it on when the config asks for it.
+    gate_capture: bool = False
+    utterance_max_s: float = 6.0
+    tail_silence_s: float = 0.7
+    silence_rms: float = 400.0
     simulated: bool = True
     _last_listen_time: float = 0.0
     _listening: bool = False
     _interrupted: bool = False
+    # Per-stage seconds for the most recent listen and speak. A turn total cannot
+    # say which stage is slow, and the latency work needs capture, recognition,
+    # synthesis and playback measured separately on the board.
+    last_listen: dict[str, float] = field(default_factory=dict)
+    last_speak: dict[str, float] = field(default_factory=dict)
 
     def is_microphone_available(self) -> bool:
         return self.mic.is_available()
@@ -455,13 +495,29 @@ class VoiceOrchestrator:
     def listen_once(self, timeout: float | None = None) -> str:
         timeout = timeout or self.listen_timeout_s
         self._listening = True
+        self.last_listen = {}
         try:
-            audio = self.mic.record(timeout=timeout)
+            started = time.monotonic()
+            if self.gate_capture:
+                audio = self.mic.record_gated(max_s=self.utterance_max_s,
+                                              silence_s=self.tail_silence_s,
+                                              threshold=self.silence_rms,
+                                              timeout=timeout)
+            else:
+                audio = self.mic.record(timeout=timeout)
+            capture_s = time.monotonic() - started
             if self._check_interrupted():
                 raise VoiceInterrupted("Interrupted during listen")
             if not audio:
+                self.last_listen = {"capture_s": round(capture_s, 3)}
                 raise VoiceTimeout("No audio captured")
+            started = time.monotonic()
             text = self.stt.transcribe(audio)
+            self.last_listen = {
+                "capture_s": round(capture_s, 3),
+                "stt_s": round(time.monotonic() - started, 3),
+                "audio_bytes": len(audio),
+            }
             if not text:
                 raise VoiceRecognitionError("Empty transcription")
             self._last_listen_time = time.time()
@@ -469,13 +525,35 @@ class VoiceOrchestrator:
         finally:
             self._listening = False
 
+    def stop_speaking(self) -> None:
+        """Kill the current playback, if the speaker can be killed."""
+        stop = getattr(self.speaker, "stop", None)
+        if callable(stop):
+            stop()
+
     def speak(self, text: str) -> None:
         if not text:
             return
+        started = time.monotonic()
         audio = self.tts.synthesize(text)
-        if audio:
-            self.speaker.play(audio)
-        # If synthesis fails, just continue - error handling is lenient
+        synth_s = round(time.monotonic() - started, 3)
+        if not audio:
+            # Synthesis failure stays lenient for the caller, but it is measured:
+            # a silent robot whose TTS died mid-turn has to be distinguishable on
+            # the board from one that never got an answer at all.
+            self.last_speak = {"words": len(text.split()), "tts_s": synth_s,
+                               "play_s": 0.0, "first_audio_s": None, "bytes": 0}
+            return
+        started = time.monotonic()
+        self.speaker.play(audio)
+        play_s = round(time.monotonic() - started, 3)
+        # `first_audio_s` is the synthesis bound, not a measurement of the card
+        # starting: playback here is a blocking subprocess handed the whole clip,
+        # so audio cannot begin before synthesis ends. Sampling the real start
+        # needs chunked playback, and that is what this number is staged for.
+        self.last_speak = {"words": len(text.split()), "tts_s": synth_s,
+                           "play_s": play_s, "first_audio_s": synth_s,
+                           "bytes": len(audio)}
 
     def wait_for_wake_word(self, timeout: float = 10.0) -> bool:
         if self.wake is None:
@@ -499,8 +577,11 @@ class VoiceOrchestrator:
         try:
             return self.parser.parse(text)
         except Exception:
+            # The fallback used to name a CommandKind that does not exist, so
+            # the safety net raised instead of catching. Unrecognised speech is
+            # a question.
             return VoiceCommand(
-                kind=CommandKind.TEXT,
+                kind=CommandKind.QUERY,
                 text=text,
                 original=text,
                 dangerous=False,

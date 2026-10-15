@@ -71,3 +71,15 @@ class MotorService:
             self.link.request_estop()
         except Exception:  # noqa: BLE001 - estop must not die because link is down
             logger.exception("failed to transmit E-stop frame; watchdog will latch")
+
+    def clear_estop(self, source: str = "operator") -> bool:
+        """Clear the Pi-side latch, after the caller has verified the link.
+
+        This deliberately does not touch the ESP32. The chassis holds until it
+        receives a RESET frame, so the caller sends RESET first and only then
+        re-arms here - a robot with a live fault can never end up with an armed
+        Pi gate and a braked ESP32 disagreeing about what is safe.
+        """
+        cleared = self.gate.clear_estop()
+        logger.warning("e-stop latch cleared on the Pi side (source=%s)", source)
+        return cleared

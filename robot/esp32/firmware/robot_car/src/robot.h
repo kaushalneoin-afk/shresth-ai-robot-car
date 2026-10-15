@@ -27,7 +27,7 @@
 namespace pie {
 
 constexpr u8 FW_VERSION_MAJOR = 2;
-constexpr u8 FW_VERSION_MINOR = 0;
+constexpr u8 FW_VERSION_MINOR = 1;
 constexpr u8 FW_VERSION_PATCH = 0;
 
 class RobotBrain {

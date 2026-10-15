@@ -40,8 +40,15 @@ class PhysicalValidation:
         self._current_test: str | None = None
         self._failed_critical = False
 
-    def add_test(self, test_id: str, name: str, expected: str, requires_physical: bool = True) -> TestResult:
-        tr = TestResult(test_id=test_id, name=name, expected=expected, requires_physical=requires_physical)
+    def add_test(
+        self, test_id: str, name: str, expected: str, requires_physical: bool = True
+    ) -> TestResult:
+        tr = TestResult(
+            test_id=test_id,
+            name=name,
+            expected=expected,
+            requires_physical=requires_physical,
+        )
         self.results.append(tr)
         return tr
 
@@ -56,7 +63,9 @@ class PhysicalValidation:
         if t:
             t.evidence.update(evidence)
 
-    def record_result(self, test_id: str, actual: str, status: str, error: str = "", fix: str = "") -> None:
+    def record_result(
+        self, test_id: str, actual: str, status: str, error: str = "", fix: str = ""
+    ) -> None:
         t = self.get_test(test_id)
         if not t:
             return

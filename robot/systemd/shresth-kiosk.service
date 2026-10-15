@@ -13,7 +13,10 @@ Environment=XDG_RUNTIME_DIR=/run/user/1000
 Environment=HOME=/home/krptech
 WorkingDirectory=/home/krptech/piebot
 ExecStartPre=/bin/sleep 2
-ExecStart=/home/krptech/piebot/scripts/shresth-kiosk.sh
+# Invoke through bash, not the file's own exec bit: scp/ansible deployments
+# routinely land shell scripts as 0644, and systemd then fails the unit with
+# status=203/EXEC "Permission denied" at boot.
+ExecStart=/bin/bash /home/krptech/piebot/scripts/shresth-kiosk.sh
 Restart=on-failure
 RestartSec=3
 TTYPath=/dev/tty1

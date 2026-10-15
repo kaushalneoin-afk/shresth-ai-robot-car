@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 import time
 from pathlib import Path
 
@@ -21,6 +22,11 @@ from app.safety.models import GateState
 def runtime(tmp_path: Path) -> RobotRuntime:
     env = EnvironmentConfig(state_dir=tmp_path / "state")
     runtime = RobotRuntime(env=env)
+    # This file tests the command chain with an ARMED gate, so it says so
+    # instead of inheriting whatever the bench's `motion_ready` happens to be:
+    # on a robot declared not ready every move below would be refused by the
+    # disarmed gate, and the test would be measuring the operator's switch.
+    runtime.config.motion_ready = True
     runtime.start()
     yield runtime
     runtime.shutdown(clean=True, reason="test teardown")
@@ -44,6 +50,10 @@ class TestStartup:
         assert runtime.state_store.value.boot_count == 1
         assert runtime.state_store.value.last_boot_mode == "dev"
 
+    @pytest.mark.skipif(
+        sys.platform.startswith("linux"),
+        reason="asserts the off-Pi refusal; on a real Pi the guard must not fire",
+    )
     def test_hardware_test_mode_refuses(self, tmp_path: Path) -> None:
         env = EnvironmentConfig(state_dir=tmp_path / "state")
         with pytest.raises(HardwareUnavailableError, match="Linux host"):
@@ -176,3 +186,69 @@ class TestGracefulShutdown:
     def test_tick_before_shutdown_does_not_error(self, runtime: RobotRuntime) -> None:
         runtime.tick(0.05)
         assert runtime.state.state in (RobotState.READY, RobotState.ESTOP)
+
+
+class TestHeartbeatBootGrace:
+    """The heartbeat clock starts at first contact, not at process start.
+
+    Measured on the bench: opening /dev/ttyACM0 resets the ESP32, so it boots
+    after the Pi is already ticking. Arming the watchdog in start() expired
+    ~2 s into every single boot and latched an e-stop on a link that had never
+    had the chance to answer - `no heartbeat for >2.0s` followed immediately by
+    `recovered (feed after expiry)`.
+    """
+
+    def _silent_link(self, runtime: RobotRuntime) -> None:
+        runtime.registry.esp32.heartbeat_ok = lambda: False
+
+    @staticmethod
+    def _tick_past_heartbeat(runtime: RobotRuntime, tick_s: float = 0.05) -> None:
+        """Run enough ticks to reach the heartbeat cadence (0.5 s / 0.05 s)."""
+        every = max(1, round(runtime.config.esp32.heartbeat_interval_s / tick_s))
+        for _ in range(every):
+            runtime.tick(tick_s)
+
+    def test_a_silent_link_during_the_grace_window_does_not_latch(
+        self, runtime: RobotRuntime
+    ) -> None:
+        self._silent_link(runtime)
+        runtime._heartbeat_deadline = time.monotonic() + 30.0
+        self._tick_past_heartbeat(runtime)
+        assert runtime.watchdogs.heartbeat.armed is False
+        assert runtime.state.state is RobotState.READY
+
+    def test_the_watchdog_arms_on_first_contact(
+        self, runtime: RobotRuntime
+    ) -> None:
+        assert runtime.watchdogs.heartbeat.armed is False
+        self._tick_past_heartbeat(runtime)  # simulation link answers
+        assert runtime.watchdogs.heartbeat.armed is True
+        assert runtime.state.state is RobotState.READY
+
+    def test_an_expired_grace_window_arms_anyway(
+        self, runtime: RobotRuntime
+    ) -> None:
+        # A chip that never answers must not buy a permanent free pass.
+        self._silent_link(runtime)
+        runtime._heartbeat_deadline = time.monotonic() - 1.0
+        self._tick_past_heartbeat(runtime)
+        assert runtime.watchdogs.heartbeat.armed is True
+
+    def test_a_link_that_dies_after_contact_still_stops_the_robot(
+        self, runtime: RobotRuntime
+    ) -> None:
+        self._tick_past_heartbeat(runtime)
+        assert runtime.watchdogs.heartbeat.armed is True
+        self._silent_link(runtime)
+        runtime.watchdogs.heartbeat._last_feed = time.monotonic() - 99.0
+        events = runtime.tick(0.05)
+        assert "watchdog-esp32-heartbeat" in events
+        assert runtime.state.state is RobotState.ESTOP
+        assert runtime.registry.motors.gate_state() is GateState.ESTOP
+
+    def test_start_does_not_arm_the_watchdog_itself(
+        self, runtime: RobotRuntime
+    ) -> None:
+        # `start()` ticks nothing, so arming there is exactly the old bug.
+        assert runtime.watchdogs.heartbeat.armed is False
+        assert runtime._heartbeat_deadline > 0.0

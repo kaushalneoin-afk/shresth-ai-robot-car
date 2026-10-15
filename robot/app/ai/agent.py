@@ -43,6 +43,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from app.ai.conversation import ConversationLog, ConversationMemory, redact
+from app.ai.instant import instant_answer
 from app.ai.intent import DEFAULT_INTENT_PROCESSOR, IntentProcessor, UserIntent
 from app.ai.ollama_client import OllamaClient, OllamaClientError
 from app.ai.tools import MOTION_TOOLS, ToolRegistry, ToolResult
@@ -128,11 +129,106 @@ def intent_is_action(text: str) -> bool:
     return bool(_ACTION_REQUEST_RE.search(text))
 
 
+# Questions only a camera can answer. A 3B model on a Pi 4 rarely emits the
+# `analyze_scene` tool call these need, so the ask is recognised deterministically
+# and the robot looks whether or not the model cooperates.
+#
+# The verbs are deliberately not triggers on their own: "look on the bright
+# side", "watch a movie" and "what is python" are conversation, and the old
+# bare-verb list sent them through a 100 s vision pass that could not answer
+# them. A perception verb routes to the camera only inside a question frame
+# ("what do you see", "can you look") or toward something in the frame
+# ("look at this"). A look must also cover the plain spatial ask - "what is
+# in front of you?" names no verb at all.
+_VISUAL_QUESTION_RE = re.compile(
+    r"\b(finger|fingers|thumb|thumbs|hand|holding|gesture|colour|color)\b"
+    r"|\b(what|who|which|how\s+many|is\s+there|are\s+there|describe)\b[^.?]*\b"
+    r"(this|that|these|those|picture|photo|scene|in\s+front)\b"
+    r"|\b(do|can|could|will|what|how)\b[^.?]{0,25}?\b(see|saw|seeing|"
+    r"look|looking|watch|view)\b"
+    r"|\b(look|see|watch|view)\b[^.?]*\b(this|that|these|those)\b",
+    re.I,
+)
+
+
+# The prompt a plain question gets answered from. `SYSTEM_PROMPT` above is 550
+# tokens on its own and the tool schema adds another ~450, and prefill - not
+# decode - is what a Pi 4B pays for: measured on the board with moondream, a
+# 1292-token prompt needed 65-112 s before the first token, so the tool-shaped
+# turn can never answer inside any budget an operator would wait through, and it
+# made every spoken question fall back to "the AI assistant is unavailable".
+#
+# This block is byte-stable so Ollama's prefix cache does the work after the
+# first turn: the same measurement showed a 593-token prompt prefilling in 0.5 s
+# once cached versus 112 s cold, and a warm chat turn answering in 4.5 s total.
+# History is deliberately absent - moondream is a base model, and a transcript
+# in front of the question made it complete the dialogue instead of answering it.
+_CHAT_SYSTEM = (
+    "You are SHRESTH AI, a small robot on wheels. Answer the operator in one "
+    "short spoken sentence of plain words. Never state a figure about this "
+    "robot's own battery, sensors or status, and never promise movement - its "
+    "drive system is not ready."
+)
+# Two measurements decided this wording on the board, both through the production
+# chat path with `llama3.2:1b`:
+#   2026-10-14, 2026-10-13 - the earlier version said "Say that you do not know
+#     rather than guessing", which was the right instruction for moondream (a base
+#     completion model that answered "who wrote the play Hamlet?" with "A) Yes")
+#     and a licence to refuse for an instruction model: asked three world
+#     questions it knew, it answered "I don't know." to all three with the clause
+#     and got all three right (Hamlet, Python, why the sky is blue) without it.
+#   A prompt with no system block at all also answered, but rambled for the whole
+#     budget and took 26 s instead of 7-15 s, so the one-sentence instruction is
+#     kept.
+# What the model says about the outside world is therefore no longer policed by
+# prose. The claims that an operator could act on are still policed by code: a
+# number about this robot's own state that the state never reported degrades the
+# turn (`_TELEMETRY_CLAIM_RE` in `_ask_llm_chat`), and so does a sentence that
+# promises movement (`_chat_promises_motion`).
+
+# The two kinds of ask that can justify a tool round trip, and so still pay for
+# the full prompt. Whether either of them actually does is decided by
+# `AIAgent._needs_tool_round_trip`, because "paying" on this board is 65-142 s of
+# prefill. Camera questions were already answered by `_answer_by_looking` and
+# status asks by the deterministic planner before the turn reaches here.
+_SEARCH_WORTHY_RE = re.compile(
+    r"\b(search|look up|find online|on the internet|weather|news|score)\b",
+    re.I,
+)
+_MOTION_WORTHY_RE = re.compile(
+    r"\b(patrol|navigate|waypoint|return to dock|start the mission)\b",
+    re.I,
+)
+
+
+_NEGATION_RE = re.compile(
+    r"\b(not|never|no\b|cannot|can't|won't|unable|refus\w*|still)\b", re.I)
+
 _NUMBER_RE = re.compile(r"\d+(?:\.\d+)?")
+
+# A sentence that claims a quantity of this robot's own. Only these are checked
+# against the real state, because only these have a source the board can consult
+# - and a wrong one is what an operator would act on.
+_TELEMETRY_CLAIM_RE = re.compile(
+    r"\b(batter\w*|volts?|charge|amps?|watts?|sensor\w*|sonar|ultrasonic|"
+    r"obstacle\w*|distance|speed|velocity|uptime|duty|rpm|signal|wifi|network)\b",
+    re.I,
+)
 
 # Values the robot legitimately quotes that are not sensor readings, so the
 # grounding check does not flag them as invented measurements.
 _ALLOWED_NON_MEASUREMENTS = {"1", "2", "3", "4"}
+
+# Sentence splitting for the streamed chat answer. The marker strip mirrors
+# `_spoken_answer`: a base model answering in completion style opens with
+# "Answer:" or similar, and that prefix must never be spoken.
+_ANSWER_MARKER_RE = re.compile(
+    r"^(answer|agent|assistant|operator|shresth(?:\s+ai)?)\s*[:=-]\s*", re.I)
+# A sentence ends at punctuation only when whitespace or the end follows, so
+# "8.4 volts" is not a sentence boundary.
+_SENTENCE_END_RE = re.compile(r"[.!?](?=\s|$)")
+_STREAM_MAX_SENTENCES = 2
+_STREAM_MAX_CHARS = 200
 
 
 def _numbers_in(data: Any) -> set[str]:
@@ -203,6 +299,9 @@ class RobotStateView:
     clearances_cm: dict[str, float | None] = field(default_factory=dict)
     camera: dict[str, Any] = field(default_factory=dict)
     active_mission: dict[str, Any] | None = None
+    # Defaults to True: an unlabelled snapshot must read as simulated, never as
+    # verified hardware.
+    simulated: bool = True
     history: list[dict[str, Any]] = field(default_factory=list)
 
     def summary(self) -> dict[str, Any]:
@@ -218,6 +317,7 @@ class RobotStateView:
                 "clearances_cm": self.clearances_cm,
                 "camera": self.camera,
                 "active_mission": self.active_mission,
+                "simulated": self.simulated,
             }
         )
 
@@ -386,7 +486,8 @@ class AIAgent:
                 "no vision analyzer attached (needs a camera and the vision pipeline)"
             )
         question = str(args.get("question") or "What do you see in front of the robot?")
-        result = self._vision.describe(question)
+        result = self._vision.describe(
+            question, max_tokens=self.config.vision_max_tokens)
         # Frames are never persisted; only this description reaches the log.
         return dict(result)
 
@@ -408,19 +509,128 @@ class AIAgent:
 
     # -- main entry --------------------------------------------------------- #
 
-    def ask(self, text: str) -> AgentReply:
-        """Answer `text`. Never raises; degrades to the rule-based path."""
+    def warm_up(self) -> bool:
+        """Put the text model in RAM before anybody is waiting on an answer.
+
+        Measured on the board 2026-10-13: the same question cost 89.9 s cold and
+        0.62 s warm, and `chat_timeout_s` is 75 s - so the first spoken question
+        after a boot or an idle spell is guaranteed to time out and degrade. One
+        token of a throwaway prompt is the cheapest way to make Ollama load the
+        model, and it is loaded with the configured residency budget so it stays.
+
+        Returns whether the model answered; a False is not a fault, it only means
+        the next turn will pay the load itself.
+        """
+        if not self.available and not self.probe():
+            return False
+        try:
+            self._client.generate(
+                "hi",
+                model=self.config.model,
+                options={"num_predict": 1, "num_ctx": int(self.config.num_ctx)},
+                timeout_s=self.config.warm_up_timeout_s,
+                keep_alive=self.config.keep_alive,
+            )
+        except OllamaClientError as exc:
+            logger.warning("model warm-up failed for %s: %s", self.config.model, exc)
+            return False
+        logger.info("model %s loaded (warm-up)", self.config.model)
+        return True
+
+    def _release_text_model(self) -> None:
+        """Hand the text model's RAM back before a look.
+
+        Two 1.3-1.5 GB models do not fit in this board's 3.8 GB, so exactly one
+        can be resident. Measured on the board 2026-10-14: a look asked while
+        llama3.2:1b was resident did not finish in 360 s - twice, with
+        MemAvailable pinned near 1.14 GB the whole time - while the same request
+        shape answered in 34-49 s on 2026-10-13 when moondream was the only model
+        loaded. Releasing the text model is the difference between a look that
+        answers and one that times out. The cost is that the next spoken question
+        pays the reload, and `_rearm_text_model` starts paying it immediately.
+        """
+        loaded = self._client.loaded_models()
+        if not any(name.startswith(self.config.model) for name in loaded):
+            # Nothing to release. Asking would load it just to unload it.
+            return
+        try:
+            self._client.generate(
+                "hi",
+                model=self.config.model,
+                options={"num_predict": 1, "num_ctx": int(self.config.num_ctx)},
+                timeout_s=self.config.chat_timeout_s,
+                keep_alive="0",
+            )
+            logger.info("released %s for the duration of a look", self.config.model)
+        except (OllamaClientError, OSError) as exc:
+            # A failed release is not a reason to refuse the look: the vision
+            # request simply shares the RAM as it always did.
+            logger.warning("could not release %s before a look: %s",
+                           self.config.model, exc)
+
+    def _rearm_text_model(self) -> None:
+        """Start loading the text model back the moment a look is over.
+
+        Runs on the AI worker thread, which is never the control loop. Doing it
+        here rather than at the next question means the operator's next ask meets
+        a model that is already part-way up instead of starting the load then.
+        """
+        if not self.config.enabled:
+            return
+        self.warm_up()
+
+    def ask(self, text: str,
+            on_sentence: Callable[[str], None] | None = None) -> AgentReply:
+        """Answer `text`. Never raises; degrades to the rule-based path.
+
+        `on_sentence`, when given, receives each finished sentence of a chat
+        answer as it streams, before the turn is over - the voice path speaks it
+        while the rest is still decoding. Sentences are gated by the same
+        checks as a finished answer, so a streamed sentence is as safe as a
+        spoken-whole one; the tool round trip is not streamed because its
+        answer is a JSON envelope, not prose.
+        """
         started = time.monotonic()
         self.memory.add_user(text)
         if self.config.log_conversations and self._log is not None:
             self._log.append("user_message", {"text": text})
 
+        # Computed, not modelled: this runs before `enabled` is consulted because
+        # it needs no model at all, so "2 + 2" answers in microseconds even while
+        # Ollama is loading, degraded, or switched off for the drive-system
+        # freeze. Answers here are exact by construction - anything this module
+        # cannot fully resolve returns None and falls through to the LLM.
+        instant = instant_answer(text)
+        if instant is not None:
+            logger.info("route=deterministic model=none ask=%r", text[:60])
+            return self._instant_reply(instant, started)
+
         if not self.config.enabled:
             return self._degrade(text, "llm disabled in config", started)
 
+        if _VISUAL_QUESTION_RE.search(text) and not intent_is_action(text):
+            looked = self._answer_by_looking(text, started)
+            if looked is not None:
+                return looked
+
+        if _SEARCH_WORTHY_RE.search(text) and self._search is None:
+            # Live data has no source on this robot, so the honest answer is the
+            # one the deterministic planner also gives: say it cannot look it up.
+            # Measured on the board 2026-10-13: with the search endpoint disabled,
+            # the short prompt answered "what will the weather be tomorrow" with
+            # "Sunny" in 2.2 s - a confident invention about a world the robot has
+            # no sensor for. Speed is not the win here; refusing to invent is.
+            return self._no_search(text, started)
+
         self._busy = True
         try:
-            reply = self._ask_llm(text, started)
+            if self.config.chat_mode and not self._needs_tool_round_trip(text):
+                reply = self._ask_llm_chat(text, started, on_sentence=on_sentence)
+            else:
+                reply = self._ask_llm(text, started)
+            logger.info("route=text model=%s degraded=%s latency_s=%.2f",
+                        self.config.model, reply.degraded,
+                        time.monotonic() - started)
         except (OllamaClientError, TimeoutError, OSError) as exc:
             self._available = False
             logger.warning("llm unavailable (%s); degrading", exc)
@@ -431,6 +641,368 @@ class AIAgent:
         finally:
             self._busy = False
         return reply
+
+    def _answer_by_looking(self, asked: str, started: float) -> AgentReply | None:
+        """Answer a visual question by looking, without consulting the text model.
+
+        `analyze_scene` is the right tool for "what is this" or "how many
+        fingers", but a 3B model on a Pi 4 usually replies with prose and no tool
+        call, so such a question never reached a camera. This path recognises the
+        ask deterministically, grabs a frame, and speaks what the vision model
+        actually reported.
+
+        Returns None only when there is nothing wired to look with, so the turn
+        still falls through to the text model. A failed look is spoken as a failed
+        look: the robot never describes a frame it did not receive.
+        """
+        if self._vision is None or not self.config.vision_enabled:
+            return None
+        logger.info("route=vision model=%s ask=%r",
+                    self.config.vision_model or self.config.model, asked[:60])
+        self._busy = True
+        self._release_text_model()
+        try:
+            result = dict(self._vision.describe(
+                asked, max_tokens=self.config.vision_max_tokens))
+        except LookupError as exc:
+            return self._no_view(str(exc), started)
+        except Exception as exc:  # noqa: BLE001 - a vision fault must not stop the turn
+            logger.exception("vision lookup failed")
+            return self._no_view(f"the vision pass failed ({type(exc).__name__})", started)
+        finally:
+            self._busy = False
+            self._rearm_text_model()
+
+        answer = str(result.get("answer") or "").strip()
+        if not answer:
+            return self._no_view("the vision model returned no description", started)
+        if result.get("simulated"):
+            answer = f"{answer}. That came from a simulated frame, not a real view."
+        tool = ToolResult(tool="analyze_scene", ok=True, data=result)
+        results = [tool]
+        reply_text = self._ground_in_tool_data(asked, answer, results)
+        self.memory.add_agent(reply_text, tools=[tool.tool])
+        if self.config.log_conversations and self._log is not None:
+            # The frame itself is never logged - only this sentence about it.
+            self._log.append(
+                "vision_reply",
+                {"text": reply_text, "camera": result.get("camera"),
+                 "simulated": bool(result.get("simulated")),
+                 "latency_s": round(time.monotonic() - started, 2)},
+            )
+        return AgentReply(
+            text=reply_text,
+            degraded=False,
+            tool_results=results,
+            latency_s=time.monotonic() - started,
+            model=self.config.vision_model or self.config.model,
+            simulated=bool(result.get("simulated")),
+        )
+
+    def _no_view(self, reason: str, started: float) -> AgentReply:
+        """Report a failed look with the camera's own reason, and no invention."""
+        notice = f"I tried to look but could not: {reason}."
+        self.memory.add_agent(notice, degraded=True, reason=reason)
+        if self.config.log_conversations and self._log is not None:
+            self._log.append("vision_failure", {"reason": reason})
+        return AgentReply(
+            text=notice,
+            degraded=True,
+            reason=reason,
+            tool_results=[ToolResult(tool="analyze_scene", ok=False,
+                                     error=reason, unavailable=True)],
+            latency_s=time.monotonic() - started,
+        )
+
+    def _instant_reply(self, answer: str, started: float) -> AgentReply:
+        """Record an answer that was computed rather than generated."""
+        self.memory.add_agent(answer)
+        if self.config.log_conversations and self._log is not None:
+            self._log.append("instant_reply", {
+                "text": answer,
+                "latency_s": round(time.monotonic() - started, 3)})
+        return AgentReply(
+            text=answer,
+            degraded=False,
+            tool_results=[],
+            latency_s=time.monotonic() - started,
+            model="deterministic",
+        )
+
+    def _no_search(self, asked: str, started: float) -> AgentReply:
+        """Say the robot cannot look that up, instead of inventing an answer.
+
+        `llm.web_search_enabled` is off on this build and the box has no feed for
+        weather, news or scores, so there is nothing to answer from. Measured on
+        the board 2026-10-13, moondream replied to "what will the weather be
+        tomorrow" with "Sunny" - the same failure as `_no_view` describes for the
+        camera, and the same rule applies: a question the robot has no sensor for
+        gets a refusal, never a guess.
+        """
+        reason = "no web search endpoint is configured on this robot"
+        notice = ("I have no way to look that up - this robot has no web search, "
+                  "so I cannot check the weather, news or scores. Ask me about my "
+                  "own battery, sensors, camera or status instead.")
+        self.memory.add_agent(notice, degraded=True, reason=reason)
+        if self.config.log_conversations and self._log is not None:
+            self._log.append("search_failure", {"reason": reason, "text": asked})
+        return AgentReply(
+            text=notice,
+            degraded=True,
+            reason=reason,
+            tool_results=[ToolResult(tool="search_web", ok=False,
+                                     error=reason, unavailable=True)],
+            latency_s=time.monotonic() - started,
+        )
+
+    def _needs_tool_round_trip(self, text: str) -> bool:
+        """True only when a tool call could actually change the answer.
+
+        Routing here costs the 1292-token tool prompt - 65-142 s of prefill
+        measured on this board 2026-10-13 - so it has to buy something. Two things
+        can: a web search, which needs `llm.web_search_enabled` (default off, and
+        without it `search_web` only raises "no web search endpoint configured"),
+        and motion, which needs an armed gate. While the operator has declared the
+        drive system not ready the gate is DISARMED and the runtime refuses the
+        mission before the agent is ever consulted, so sending a patrol request to
+        the tool prompt spends two minutes of prefill to arrive at a refusal the
+        deterministic planner gives in milliseconds.
+        """
+        if _SEARCH_WORTHY_RE.search(text):
+            return self._search is not None
+        if _MOTION_WORTHY_RE.search(text):
+            return (self._request_mission is not None
+                    and self._state().gate_state == "armed")
+        return False
+
+    def _ask_llm_chat(self, text: str, started: float,
+                      on_sentence: Callable[[str], None] | None = None) -> AgentReply:
+        """Answer a plain question from a prompt this board can actually prefill.
+
+        No tools, no state dump, no history - the whole point is a short, stable
+        prefix. Measured on the Pi with moondream: this shape answered in 4.5 s
+        warm, while the tool-shaped 1292-token prompt needed 65-112 s of prefill
+        and never finished inside a wait an operator would accept.
+
+        The model is given no sensor numbers, so a number it claims about this
+        robot is unverifiable by construction: those turns go back to the
+        deterministic path, which answers from the real state instead of
+        repeating a guess.
+        """
+        if not self.available and not self.probe():
+            return self._degrade(text, "ollama unreachable", started)
+
+        if on_sentence is not None and self.config.stream_chat:
+            streamed = self._ask_llm_chat_stream(text, started, on_sentence)
+            if streamed is not None:
+                return streamed
+            # Nothing speakable came out of the stream; fall through to the
+            # whole-answer path, which reports the failure properly.
+
+        answer = self._client.generate(
+            # The question only, never a hand-written "Answer:" wrapper. Measured
+            # on the board 2026-10-13 with moondream, whose Ollama template
+            #   {{ if .Prompt }} Question: {{ .Prompt }}\n\n{{ end }} Answer: {{ .Response }}\n
+            # already writes that marker: a prompt ending in "Answer:" made the
+            # first sampled token the stop token (eval_count 1, empty response)
+            # for every question. The bare question is also what an instruction
+            # model needs - its own chat template does the wrapping.
+            text,
+            model=self.config.model,
+            system=_CHAT_SYSTEM,
+            options={"temperature": 0.0,
+                     "num_predict": int(self.config.chat_max_tokens),
+                     "num_ctx": int(self.config.num_ctx)},
+            timeout_s=self.config.chat_timeout_s,
+            keep_alive=self.config.keep_alive,
+        )
+        spoken = self._spoken_answer(str(answer or ""))
+        if not spoken:
+            return self._degrade(text, "chat model returned no answer", started)
+
+        # Only a number claimed about this robot can be checked against this
+        # robot's state, and only such a number was ever the fabrication risk:
+        # the board has no feed for the outside world. Measured on the board
+        # 2026-10-14, the version of this guard that inspected every number
+        # degraded correct world facts along with invented telemetry, so the
+        # check is scoped to sentences that claim a robot quantity.
+        invented = set()
+        if _TELEMETRY_CLAIM_RE.search(spoken):
+            invented = {
+                n for n in _NUMBER_RE.findall(spoken)
+                if n not in _numbers_in(self._state().summary())
+                and n not in _ALLOWED_NON_MEASUREMENTS
+            }
+        if invented:
+            logger.warning(
+                "chat answer volunteered unsourced numbers %s: %r",
+                sorted(invented), spoken[:120])
+            return self._degrade(
+                text, "chat answer contained an unsourced number", started)
+        if self._chat_promises_motion(spoken):
+            # A sentence that claims the robot will move is not a style problem:
+            # the drive system is not ready and the operator would act on it.
+            return self._degrade(text, "chat answer promised an action", started)
+
+        self.memory.add_agent(spoken)
+        if self.config.log_conversations and self._log is not None:
+            self._log.append("chat_reply", {
+                "text": spoken,
+                "latency_s": round(time.monotonic() - started, 2)})
+        return AgentReply(
+            text=spoken,
+            degraded=False,
+            tool_results=[],
+            latency_s=time.monotonic() - started,
+            model=self.config.model,
+            simulated=False,
+        )
+
+    def _ask_llm_chat_stream(self, text: str, started: float,
+                             on_sentence: Callable[[str], None]) -> AgentReply | None:
+        """Stream a chat answer, handing over each finished safe sentence.
+
+        Measured on this board 2026-10-15: warm TTFT is 0.3-0.7 s but decode
+        runs at only ~4 tok/s, so waiting for the whole answer costs 3-10 s
+        where its first spoken sentence is ready about three times sooner.
+        Every sentence passes the same two gates the finished answer passes -
+        no unsourced numbers about this robot, no promised motion - before the
+        caller may speak it. A sentence that fails its gate is dropped and the
+        rest of the generation abandoned; sentences already spoken passed their
+        own gates, so the reply becomes exactly what was said. Returns None
+        when nothing speakable came out, so the whole-answer path can report
+        the failure properly. An error after at least one spoken sentence is
+        treated as the end of the answer, never as a take-back.
+        """
+        spoken: list[str] = []
+        buffer = ""
+        chars = 0
+        give_up = False
+        gen = self._client.generate_stream(
+            text,
+            model=self.config.model,
+            system=_CHAT_SYSTEM,
+            options={"temperature": 0.0,
+                     "num_predict": int(self.config.chat_max_tokens),
+                     "num_ctx": int(self.config.num_ctx)},
+            timeout_s=self.config.chat_timeout_s,
+            keep_alive=self.config.keep_alive,
+        )
+        try:
+            for fragment in gen:
+                buffer += fragment
+                while len(spoken) < _STREAM_MAX_SENTENCES and chars < _STREAM_MAX_CHARS:
+                    match = _SENTENCE_END_RE.search(buffer)
+                    if match is None:
+                        break
+                    sentence = buffer[:match.end()].strip()
+                    buffer = buffer[match.end():].lstrip()
+                    if not spoken:
+                        sentence = _ANSWER_MARKER_RE.sub("", sentence).strip()
+                    if not sentence:
+                        continue
+                    if not self._sentence_gate_ok(sentence):
+                        give_up = True
+                        break
+                    sentence = sentence[:_STREAM_MAX_CHARS - chars]
+                    spoken.append(sentence)
+                    chars += len(sentence)
+                    on_sentence(sentence)
+                if give_up or chars >= _STREAM_MAX_CHARS \
+                        or len(spoken) >= _STREAM_MAX_SENTENCES:
+                    break
+            # Generation ended with no sentence terminator: speak what arrived,
+            # exactly as `_spoken_answer` would have.
+            if not give_up and len(spoken) < _STREAM_MAX_SENTENCES and chars < _STREAM_MAX_CHARS:
+                tail = buffer.strip()
+                if not spoken:
+                    tail = _ANSWER_MARKER_RE.sub("", tail).strip()
+                if tail and self._sentence_gate_ok(tail):
+                    tail = tail[:_STREAM_MAX_CHARS - chars]
+                    spoken.append(tail)
+                    on_sentence(tail)
+        except OllamaClientError as exc:
+            if not spoken:
+                raise
+            logger.warning("stream ended early after %d sentence(s): %s",
+                           len(spoken), exc)
+        finally:
+            gen.close()
+
+        if not spoken:
+            return None
+        answer = " ".join(spoken)
+        if give_up:
+            logger.warning("dropped a streamed sentence that failed its gate")
+        self.memory.add_agent(answer)
+        if self.config.log_conversations and self._log is not None:
+            self._log.append("chat_reply", {
+                "text": answer, "streamed": True,
+                "latency_s": round(time.monotonic() - started, 2)})
+        return AgentReply(
+            text=answer,
+            degraded=False,
+            tool_results=[],
+            latency_s=time.monotonic() - started,
+            model=self.config.model,
+            simulated=False,
+        )
+
+    def _sentence_gate_ok(self, sentence: str) -> bool:
+        """One not-yet-spoken sentence checked with the whole-answer gates."""
+        if _TELEMETRY_CLAIM_RE.search(sentence):
+            invented = {
+                n for n in _NUMBER_RE.findall(sentence)
+                if n not in _numbers_in(self._state().summary())
+                and n not in _ALLOWED_NON_MEASUREMENTS
+            }
+            if invented:
+                logger.warning("streamed sentence claimed unsourced numbers %s: %r",
+                               sorted(invented), sentence[:120])
+                return False
+        if self._chat_promises_motion(sentence):
+            logger.warning("streamed sentence promised motion: %r", sentence[:120])
+            return False
+        return True
+
+    @staticmethod
+    def _chat_promises_motion(sentence: str) -> bool:
+        """True for a claim that the robot is about to move; a denial is not one.
+
+        `_promises_action` only looks for the verb, so it also matches "I am not
+        moving right now" - which is the truthful answer to the most likely
+        question at this demo, and refusing it would throw away the reply.
+        """
+        if not _PROMISE_RE.search(sentence):
+            return False
+        return not _NEGATION_RE.search(sentence)
+
+    @staticmethod
+    def _spoken_answer(raw: str) -> str:
+        """One speakable line out of a base model's continuation.
+
+        moondream is not an instruction model: measured on the Pi it sometimes
+        answers as `Agent: ...`, keeps talking past the first sentence, or
+        starts with a newline. Cutting here is cheaper than trusting a model that
+        was not asked to stop.
+
+        Two sentences is the cap because the generation is already capped at
+        `chat_max_tokens`: on the board the joke turn produced "Why did the robot
+        go to the doctor? Because it was feeling a little under the weather." and
+        cutting at the first sentence made the robot ask a question out loud and
+        never answer it. Speech length is the only thing that changes - the model
+        had produced both by then, so there is no extra decode to wait for.
+        """
+        text = raw.strip()
+        for line in text.splitlines():
+            candidate = line.strip()
+            candidate = re.sub(r"^(answer|agent|assistant|operator|shresth(?:\s+ai)?)\s*[:=-]\s*",
+                               "", candidate, flags=re.I).strip()
+            if not candidate:
+                continue
+            kept = re.split(r"(?<=[.!?])\s", candidate)[:2]
+            return " ".join(kept).strip()[:200]
+        return ""
 
     def _ask_llm(self, text: str, started: float) -> AgentReply:
         if not self.available and not self.probe():
@@ -446,8 +1018,12 @@ class AIAgent:
             prompt,
             model=self.config.model,
             system=SYSTEM_PROMPT,
-            # A Pi 4 CPU-only: keep the answer short and the context small.
-            options={"temperature": 0.1, "num_predict": 320},
+            # A Pi 4 CPU-only: keep the answer short and the context small - both
+            # are RAM and latency, not style choices.
+            options={"temperature": 0.1,
+                     "num_predict": int(self.config.reply_max_tokens),
+                     "num_ctx": int(self.config.num_ctx)},
+            keep_alive=self.config.keep_alive,
         )
         if not isinstance(data, dict):
             return self._degrade(text, "model returned non-JSON", started)

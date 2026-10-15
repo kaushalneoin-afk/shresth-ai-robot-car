@@ -119,7 +119,7 @@ class NavigationKnowledge:
         # Handle common aliases
         q = query.lower().strip()
         # Check for home/dock/charge
-        if "home" in q or "return" in q and ("home" in q or "dock" in q or "base" in q or "charge" in q):
+        if "home" in q or ("return" in q and ("dock" in q or "base" in q or "charge" in q)):
             dock = self.get_docking_location()
             if dock:
                 return LocationEstimate(

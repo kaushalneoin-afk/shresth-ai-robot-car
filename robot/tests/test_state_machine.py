@@ -24,6 +24,19 @@ class TestStateMachine:
         with pytest.raises(InvalidStateTransition):
             sm.enter_running()  # booting -> running is not allowed
 
+    def test_estop_is_legal_from_every_pre_ready_state(self) -> None:
+        """An e-stop outranks boot progress.
+
+        Before this edge existed, a halt during boot could not be represented:
+        the motors were braked while the machine still claimed BOOTING.
+        """
+        for state in (RobotState.BOOTING, RobotState.INITIALIZING,
+                      RobotState.SAFETY_CHECK, RobotState.HARDWARE_CHECK):
+            sm = RobotStateMachine(initial=state)
+            assert sm.can(RobotState.ESTOP), state
+            sm.enter_estop("unit test")
+            assert sm.state is RobotState.ESTOP
+
     def test_estop_latches_then_clears(self) -> None:
         sm = RobotStateMachine()
         sm.enter_ready()

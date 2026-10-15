@@ -71,6 +71,15 @@ class HealthMonitor:
         self.simulated = simulated
         self.bus = bus
         self._last_sample_ts = 0.0
+        # Latest scan/report, kept so the UI can show per-channel readings
+        # without issuing an extra sonar poll on the serial link.
+        self.last_scan = None
+        self.last_scan_error = ""
+        self.last_report: HealthReport | None = None
+        # Wall clock of the newest scan. `last_scan` alone cannot say whether the
+        # clearances it holds are current, and spoken answers must not present an
+        # old scan as a reading of now.
+        self.last_scan_ts = 0.0
 
     def battery_sample(self) -> BatterySample:
         """Read + classify the battery, labelling it simulated when applicable."""
@@ -104,10 +113,15 @@ class HealthMonitor:
         if self.ultrasonic is not None:
             try:
                 scan = self.ultrasonic.scan()
+                self.last_scan = scan
+                self.last_scan_ts = time.time()
+                self.last_scan_error = ""
                 front = scan.front_clearance_cm()
                 rear = scan.rear_clearance_cm()
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
                 logger.exception("ultrasonic scan failed")
+                self.last_scan = None
+                self.last_scan_error = f"{type(exc).__name__}: {exc}"
                 ultrasonic_ok = False
 
         report = HealthReport(
@@ -125,6 +139,7 @@ class HealthMonitor:
             report.warnings.append("hardware values are real (hardware-test mode)")
 
         self._last_sample_ts = report.ts
+        self.last_report = report
         if self.bus is not None:
             self.bus.publish("health.report", report.to_dict())
         logger.debug("health: battery=%s mv=%s front=%s sim=%s",
