@@ -3261,13 +3261,43 @@ the right one at boot", and this session found that claim holds only for the
 vision unit: nothing gates `shresth-robot` on the controller being present, it
 just fails and loops. Handing the bench to the full-robot unit today is an
 operator action: `sudo systemctl restart shresth-vision` (then refused by its own
-condition) and `sudo systemctl start shresth-robot`. A reboot to observe the real
-boot ordering was not run - it is the outstanding check for this item, and it
-needs someone at the panel.
+condition) and `sudo systemctl start shresth-robot`.
+
+**The reboot check, run afterwards at 15:33 IST.** `systemctl reboot` with both
+units enabled, then read back over SSH:
+
+- `shresth-vision` - `active`, `NRestarts=0`, started `Fri 2026-10-16 15:33:05`,
+  journal `robot READY (mode=vision-only simulated=False motion_available=False)`
+  and `voice stages: {'mic': 'real', 'speaker': 'real', 'stt': 'real', 'tts':
+  'real'}`, both cameras registered, `model qwen2.5:0.5b-instruct loaded (warm-up)`.
+- `shresth-robot` - `inactive` / `SubState=dead`, `Result=success`,
+  `NRestarts=0`, and `journalctl -u shresth-robot -b` -> **No entries**. The
+  conflicting unit was never started this boot, so the 2255-restart loop measured
+  above did not recur. This settles the boot winner for this board: **vision
+  starts, the robot does not** - and the reason is ordering, not the condition, so
+  it is not a guarantee for a board where the ESP32 is present.
+- `/dev/esp32` absent after boot; `Startup finished in 2.793s (kernel) +
+  18.824s (userspace) = 21.617s`; MemAvailable 2552 MB; package temp 71.1 C.
+- The probe re-run after boot gave the same refusals: `motion_available=false`,
+  `plan_produced=null`, `route_accepted=false`, `mission_records=[]`,
+  `tick_state=stopped`, `tick_simulated=false`.
+
+So the remaining limitation is narrower than "unknown": the selection works on
+this bench, by accident of unit ordering, and nothing in the repo makes it robust
+when `/dev/esp32` appears. That is not fixed here because a fix would be an
+untested switching mechanism.
 
 Rollback of the enablement alone: `sudo systemctl disable shresth-vision`.
 Rollback of the code on the device: copy the `.bak-20261016-151808-motion-guard`
 files back over their originals and `sudo systemctl restart shresth-vision`.
+
+### Commit
+
+`9ea175f feat: refuse vision-only motion before anything is planned` - 57 files,
+7063 insertions, 182 deletions. `logs/robot.log.1` was left **unstaged** (its diff
+is generated log text, not a change of record); `logs/robot.log.2-4` and
+`../ppt_assets/` remain untracked. The device was left running
+`shresth-vision`, not stopped for the bench.
 
 
 
