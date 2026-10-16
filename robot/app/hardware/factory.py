@@ -4,6 +4,7 @@ The factory is the ONLY place allowed to construct backends. Rules:
 - `dev` / `simulation` -> simulation backends (never hardware)
 - `hardware-test` -> real backends; refuses to run unless the host + devices
   are present
+- `vision-only` -> real perception backends, no drive system at all
 """
 
 from __future__ import annotations
@@ -41,6 +42,11 @@ class HardwareBundle:
     simulated: bool
     names: dict[str, str] = field(default_factory=dict)
     link: object | None = None  # Esp32LinkClient shared with the controllers
+    # False when no controller was contacted at all. This is not the same fact
+    # as `simulated`: simulation has a mock chassis that answers, vision-only has
+    # no chassis. The runtime uses it to keep the heartbeat watchdog and the
+    # battery e-stop from firing about a link that was never opened.
+    motion_available: bool = True
 
     def safe_shutdown(self) -> None:
         if self.motors is not None:
@@ -60,8 +66,10 @@ class HardwareBundle:
         # ov5647 and the USB camera were both delivering real frames, which reads
         # as "those views are fake" in exactly the log a reviewer checks first.
         # Every field now names the backend that is actually wired.
+        motion = ("motors=" + (self.names["motors"] if self.motion_available
+                               else "none(esp32-absent)"))
         return (
-            f"kind={kind} motors={self.names['motors']} "
+            f"kind={kind} {motion} "
             f"ultrasonic={self.names['ultrasonic']} battery={self.names['battery']} "
             f"camera={self.names.get('camera', 'off')}"
         )
@@ -144,8 +152,65 @@ def _build_real(config: RobotConfig, hw: HardwareConfig) -> HardwareBundle:
     )
 
 
+def _build_vision_only(config: RobotConfig, hw: HardwareConfig) -> HardwareBundle:
+    """Real cameras, real microphone, no drive system.
+
+    Measured on the board 2026-10-16: with no ESP32 attached the full-robot unit
+    dies in `check_device('/dev/esp32')` inside `build_hardware`, before the
+    camera, voice or agent are ever constructed - so a bench that had two working
+    cameras, a working microphone and sub-second ONNX tiers could not run the
+    assistant at all. This mode fixes that without touching the rules that guard
+    the motors:
+
+    - `require_hardware_host` still applies, so Windows can never open devices.
+    - The serial link is never opened and `check_device` is never called on the
+      UART, because there is nothing to check: the answer is already known.
+    - Motor, sonar and battery come from `app.hardware.disabled`, which refuses
+      or reports unknown. No mock backend is constructed, so no invented voltage
+      or clearance can reach the screen or the safety context.
+    """
+    from app.hardware.disabled import (
+        DisabledBatteryMonitor,
+        DisabledMotorDriver,
+        DisabledUltrasonicArray,
+    )
+    from app.hardware.real import require_hardware_host
+
+    require_hardware_host("vision-only perception backends")
+
+    from app.hardware.real.backends import RealCamera
+
+    logger.warning(
+        "VISION-ONLY backends active: real camera capture, NO ESP32 link. "
+        "Motors, sonar and battery are unavailable (not simulated) and every "
+        "motion request will be refused."
+    )
+    camera = RealCamera(config.vision, mode=config.mode) if config.vision.enabled else None
+    motors = DisabledMotorDriver()
+    ultrasonic = DisabledUltrasonicArray()
+    battery = DisabledBatteryMonitor()
+    return HardwareBundle(
+        motors=motors,
+        ultrasonic=ultrasonic,
+        battery=battery,
+        camera=camera,
+        simulated=False,
+        link=None,
+        motion_available=False,
+        names={
+            "motors": motors.name,
+            "ultrasonic": ultrasonic.name,
+            "battery": battery.name,
+            "camera": "RealCamera" if camera else "off",
+        },
+    )
+
+
 def build_hardware(config: RobotConfig, hw: HardwareConfig) -> HardwareBundle:
     mode = RobotMode(config.mode)
+    if mode is RobotMode.VISION_ONLY:
+        logger.info("factory: mode=vision-only -> real perception, no drive system")
+        return _build_vision_only(config, hw)
     if not mode.is_hardware:
         logger.debug("factory: mode=%s -> simulation backends", mode.value)
         return _build_simulated(config, hw)

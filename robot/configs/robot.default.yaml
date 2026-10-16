@@ -122,10 +122,33 @@ vision:
   height: 480
   fps: 15
   exposure_us: 0            # 0 = auto; >0 = fixed exposure (hardware)
-  detection_model: simulated  # simulated | motion
+  detection_model: simulated  # simulated | motion | onnx
   confidence_threshold: 0.4
+  # `onnx` is the fast object/person tier that answers bounded questions in
+  # about a second instead of minutes. Values below were measured on this Pi
+  # 2026-10-16 (yolo11n.onnx, ONNX Runtime CPU, 640px, 2 threads: median 767 ms
+  # per frame, session load 0.21 s, 78.9C). Four threads bought nothing
+  # (804 ms) and cost 4C more, so two is the shipping default.
+  onnx_model_path: ""         # e.g. "~/piebot/models/yolo11n.onnx"
+  detection_input_size: 640   # the export's fixed input edge
+  detection_threads: 2
   scene_interval_s: 1.0
   reconnect_attempts: 3
+  # Continuous capture: one background thread owns both cameras and every
+  # consumer reads the newest frame from it, so a spoken question never reopens
+  # a device (two openers of the same USB camera have wedged this board).
+  # Measured 2026-10-16: grabbing both roles serially costs ~190 ms, so a 0.5 s
+  # cadence keeps the frame current without turning capture into steady heat on
+  # a passively cooled Pi 4B.
+  stream_cadence_s: 0.5
+  stream_stale_ms: 1500       # older than this is never announced as "now"
+  stream_idle_after_s: 30.0   # nobody looked for 30s -> pause capturing, keep cameras open
+  # Deterministic tiers (fingers, colour, person, objects) answer from that
+  # stream in 33-770 ms; measured against Moondream's 320-406 s on the same
+  # board. Set false to send every visual question back to the VLM, which is the
+  # behaviour before these tiers existed.
+  fast_tiers_enabled: true
+  fast_tier_deadline_s: 2.5   # finger smoothing gives up and says it is unsure
   human_camera:
     enabled: true
     camera_id: "1908:2310"        # GEMBIRD "USB2.0 PC CAMERA" libcamera Id
@@ -243,7 +266,12 @@ voice:
   # Extra transcripts that also count as the wake word, exactly as the
   # recogniser prints them. Fill these from the `voice heard:` journal lines on
   # the bench - never from a guess about how the name might come out.
-  wake_aliases: []
+  # "shred" is not a guess: the small Vosk model rendered a spoken "shresth" as
+  # "shred" in both bench utterances logged on 2026-10-16 ("shred what object
+  # solid from top you", "shred what object to in front top you"). With the list
+  # empty the robot's own name is unheard and no spoken question is ever acted
+  # on, so this alias is what makes voice addressable on this board.
+  wake_aliases: ["shred"]
   # Bound every blocking audio call; a dead device must not hold anything.
   timeout_s: 10.0
 

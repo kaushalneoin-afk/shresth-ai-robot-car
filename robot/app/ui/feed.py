@@ -54,6 +54,7 @@ class StatusFeed:
         board, runtime = self.board, self.runtime
         board.mode = runtime.mode.value
         board.simulated = runtime.hardware.simulated
+        board.motion_available = bool(getattr(runtime.hardware, "motion_available", True))
         board.robot_state = runtime.state.state.value
         board.watchdog_armed = runtime.watchdogs.heartbeat.armed
         board.facts.mode = runtime.mode.value
@@ -184,6 +185,7 @@ class StatusFeed:
             "ollama_version": "",
         }
         facts.update(self._probe_camera())
+        facts.update(self._probe_detector())
         if self.runtime.config.llm.enabled:
             version = http_version(self.runtime.config.llm.base_url)
             if version is not None:
@@ -255,6 +257,14 @@ class StatusFeed:
                     "camera_error": str(frame["error"])}
         source = str(frame.get("source")
                      or ("simulated" if frame.get("simulated") else ""))
+        if frame.get("stale"):
+            # The backend already tried to refresh this frame before handing it
+            # over, so an old one means the sensor stopped producing - which the
+            # screen must not present as a live picture.
+            return {"camera_frame_ok": False, "camera_frame_source": source,
+                    "camera_error": (
+                        f"last frame is {int(frame.get('newest_frame_ms') or 0)} ms old"
+                        f" (limit {int(frame.get('stale_ms') or 0)} ms)")}
         roles = _role_labels(frame.get("roles"))
         if frame.get("data") is None:
             # A mock backend never claims pixels, so it is labelled simulated.
@@ -269,6 +279,38 @@ class StatusFeed:
             return verdict
         return {"camera_frame_ok": True, "camera_frame_source": source,
                 "camera_error": "", **roles}
+
+    def _probe_detector(self) -> dict[str, Any]:
+        """Fast-tier detector facts, with the one-time warm-up paid on this thread.
+
+        Three states must stay distinguishable on screen - no model configured,
+        model loaded, model configured but failed to load - because only the last
+        one is an install to fix. The warm-up belongs here and nowhere else:
+        measured on this Pi 2026-10-16, the detector's first inference takes
+        4.1-4.4 s, and an operator must not wait through it after asking.
+        """
+        agent = getattr(self.runtime, "agent", None)
+        if agent is None:
+            return {"detector_enabled": False, "detector_configured": False,
+                    "detector_loaded": False, "detector_error": ""}
+        facts_fn = getattr(agent, "detector_facts", None)
+        if facts_fn is None:
+            return {"detector_enabled": False, "detector_configured": False,
+                    "detector_loaded": False,
+                    "detector_error": "this build exposes no fast vision tiers"}
+        try:
+            status = dict(facts_fn())
+            if status.get("configured") and not status.get("warmed"):
+                status = dict(agent.warm_up_detector())
+        except Exception as exc:  # noqa: BLE001 - an unavailable detector is a fact
+            logger.debug("detector probe failed", exc_info=True)
+            return {"detector_enabled": True, "detector_configured": True,
+                    "detector_loaded": False,
+                    "detector_error": f"{type(exc).__name__}: {exc}"}
+        return {"detector_enabled": bool(status.get("enabled")),
+                "detector_configured": bool(status.get("configured")),
+                "detector_loaded": bool(status.get("loaded")),
+                "detector_error": str(status.get("error") or "")}
 
     # -- UI commands ------------------------------------------------------ #
 

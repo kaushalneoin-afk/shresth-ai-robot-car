@@ -183,6 +183,23 @@ class VisionSpy:
         return dict(self.result)
 
 
+class FastVisionSpy(VisionSpy):
+    """A vision analyzer that also has the deterministic tiers wired in."""
+
+    def __init__(self, fast: dict[str, Any] | None = None,
+                 fast_raises: Exception | None = None, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.fast = fast
+        self.fast_raises = fast_raises
+        self.fast_calls: list[str] = []
+
+    def describe_fast(self, question: str) -> dict[str, Any] | None:
+        self.fast_calls.append(question)
+        if self.fast_raises is not None:
+            raise self.fast_raises
+        return dict(self.fast) if self.fast is not None else None
+
+
 def make_agent(
     client: FakeClient,
     mission: MissionSpy | None = None,
@@ -559,6 +576,96 @@ class TestLookPath:
         assert "simulated" in reply.text.lower()
         assert reply.simulated is True
 
+
+class TestFastVisionTiers:
+    """Bounded questions are answered by the deterministic tiers, not a VLM.
+
+    Measured on the Pi 2026-10-16: the tiers cost 33-770 ms on a real frame,
+    Moondream 320-406 s. These tests pin which answer reaches the speaker.
+    """
+
+    def test_a_finger_count_never_reaches_the_vision_model(self) -> None:
+        client = FakeClient()
+        vision = FastVisionSpy(fast={"tier": "fingers", "answer": "I see 3 fingers.",
+                                     "confident": True, "available": True,
+                                     "elapsed_ms": 610, "camera": "human",
+                                     "simulated": False})
+        agent = make_agent(client, vision=vision, vision_enabled=True)
+        reply = agent.ask("how many fingers am I showing?")
+
+        assert reply.text == "I see 3 fingers."
+        assert reply.model == "fast-vision:fingers"
+        assert reply.degraded is False
+        assert vision.calls == [], "the VLM was asked a question already answered"
+        assert client.prompts == []
+
+    def test_an_open_question_still_goes_to_the_vision_model(self) -> None:
+        vision = FastVisionSpy(fast=None)
+        agent = make_agent(FakeClient(), vision=vision, vision_enabled=True)
+        reply = agent.ask("describe what you see")
+
+        assert vision.fast_calls == ["describe what you see"]
+        assert vision.calls, "an open-ended question skipped the model it needs"
+        assert "five fingers" in reply.text.lower()
+
+    def test_a_tier_whose_tool_is_missing_falls_through(self) -> None:
+        # Moondream stays reachable until the fast tiers pass the bench tests, so
+        # an unconfigured detector must not silence the robot.
+        vision = FastVisionSpy(
+            fast={"tier": "objects", "answer": "", "confident": False,
+                  "available": False, "reason": "the detector is not configured"})
+        agent = make_agent(FakeClient(), vision=vision, vision_enabled=True)
+        reply = agent.ask("what object is that?")
+
+        assert vision.calls, "the VLM was never asked to cover for the missing tier"
+        assert "five fingers" in reply.text.lower()
+
+    def test_a_confident_refusal_is_spoken_instead_of_burning_five_minutes(
+        self,
+    ) -> None:
+        vision = FastVisionSpy(fast={"tier": "fingers", "answer": "I cannot see a hand.",
+                                     "confident": True, "available": True,
+                                     "elapsed_ms": 120, "camera": "human",
+                                     "simulated": False})
+        agent = make_agent(FakeClient(), vision=vision, vision_enabled=True)
+        reply = agent.ask("how many fingers am I showing?")
+
+        assert reply.text == "I cannot see a hand."
+        assert vision.calls == []
+
+    def test_an_unstable_reading_is_admitted_as_degraded(self) -> None:
+        vision = FastVisionSpy(fast={"tier": "fingers", "answer":
+                                     "I cannot get a reliable finger count from that.",
+                                     "confident": False, "available": True,
+                                     "elapsed_ms": 2500, "camera": "human",
+                                     "simulated": False})
+        agent = make_agent(FakeClient(), vision=vision, vision_enabled=True)
+        reply = agent.ask("how many fingers am I showing?")
+
+        assert reply.degraded is True
+        assert "reliable" in reply.text
+
+    def test_a_simulated_fast_answer_is_labelled(self) -> None:
+        vision = FastVisionSpy(fast={"tier": "colour", "answer": "It looks red.",
+                                     "confident": True, "available": True,
+                                     "elapsed_ms": 35, "camera": "human",
+                                     "simulated": True})
+        agent = make_agent(FakeClient(), vision=vision, vision_enabled=True)
+        reply = agent.ask("what colour is this?")
+
+        assert "simulated" in reply.text.lower()
+
+    def test_a_tier_that_blows_up_falls_back_instead_of_losing_the_turn(
+        self,
+    ) -> None:
+        vision = FastVisionSpy(fast_raises=RuntimeError("numpy shape mismatch"))
+        agent = make_agent(FakeClient(), vision=vision, vision_enabled=True)
+        reply = agent.ask("how many fingers am I showing?")
+
+        assert vision.calls, "the fallback VLM path was skipped"
+        assert "five fingers" in reply.text.lower()
+        assert reply.degraded is False
+
     def test_no_vision_wired_leaves_the_turn_with_the_model(self) -> None:
         client = FakeClient({"reply": "I cannot see.", "tools": []})
         agent = make_agent(client, vision=None, vision_enabled=True)
@@ -570,6 +677,41 @@ class TestLookPath:
         agent = make_agent(FakeClient(), vision=vision, vision_enabled=False)
         agent.ask("what is this?")
         assert vision.calls == []
+
+    def test_the_tiers_answer_even_with_the_vision_model_off(self) -> None:
+        """`llm.vision_enabled: false` is a RAM decision, not a blindness one.
+
+        This bench runs with moondream off precisely because a resident vision
+        model costs ~1.3 GB of a 3.8 GB board, while the ONNX tiers measured
+        33-920 ms and no extra RAM. Treating that flag as "no vision at all" left
+        the detector unreachable and the bounded question fell through to a text
+        model, which answered "I am in front of you." about a frame it never got.
+        """
+        client = FakeClient()
+        vision = FastVisionSpy(fast={"tier": "objects", "answer": "I see a cup.",
+                                     "confident": True, "available": True,
+                                     "elapsed_ms": 900, "camera": "human",
+                                     "simulated": False})
+        agent = make_agent(client, vision=vision, vision_enabled=False)
+        reply = agent.ask("what objects are in front of me?")
+
+        assert reply.text == "I see a cup."
+        assert vision.fast_calls == ["what objects are in front of me?"]
+        assert vision.calls == [], "the switched-off VLM was asked anyway"
+        assert client.prompts == []
+
+    def test_no_vlm_and_no_tier_answer_is_not_invented_by_the_text_model(
+        self,
+    ) -> None:
+        client = FakeClient({"reply": "A red ball sits in front of you.",
+                             "tools": []})
+        vision = FastVisionSpy(fast=None)
+        agent = make_agent(client, vision=vision, vision_enabled=False)
+        reply = agent.ask("what is in front of you?")
+
+        assert client.prompts == [], "a model with no camera described a frame"
+        assert reply.degraded is True
+        assert "could not" in reply.text.lower()
 
     def test_an_action_is_not_answered_by_looking(self) -> None:
         # "Follow the person you see" is a mission request. Looking first would

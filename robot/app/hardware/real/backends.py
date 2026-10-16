@@ -145,57 +145,99 @@ class RealBatteryMonitor(BatteryMonitor):
 class RealCamera(Camera):
     """Role-aware camera capture for `hardware-test` mode.
 
-    Delegates to the existing multicam pipeline rather than inventing a second
-    capture path, so the runtime and `scripts/camera_roles.py` exercise the same
-    identity-based selection (libcamera Id/Model, never /dev/video* numbering).
+    Delegates to the existing multicam pipeline through one `FrameStream` rather
+    than inventing a second capture path, so the runtime and
+    `scripts/camera_roles.py` exercise the same identity-based selection
+    (libcamera Id/Model, never /dev/video* numbering).
 
-    The pipeline is opened lazily on the first grab: libcamera startup must not
-    be able to stall the robot's boot or hold the serial loop. `source` is
-    carried in every frame dict so a synthetic frame can never be shown as a
-    live capture, and a total failure returns `ok: False` with the reason
-    instead of an empty frame.
+    The stream owns the only capture thread: cameras are opened once and kept
+    open, and `grab()` reads the newest frame the thread has already produced.
+    That matters beyond speed - two concurrent openers of the same USB device
+    have wedged this board, and every consumer (the vision bridge and the UI
+    status probe) used to call `grab_role_frames()` itself. A spoken question
+    therefore never reopens a camera and never races another reader.
+
+    Lazy on first grab: libcamera startup must not stall the robot's boot. The
+    very first call fills the cache synchronously so a one-shot script still
+    gets pixels without waiting for the loop. `source` is carried in every frame
+    dict so a synthetic frame can never be shown as a live capture, `age_ms` and
+    `stale` say how current the pixels really are so an old frame can never be
+    announced as a new observation, and a total failure returns `ok: False` with
+    the reason instead of an empty frame.
     """
 
     def __init__(self, vision_config: VisionConfig, mode: str) -> None:
         self.config = vision_config
         self.mode = mode
-        self._pipeline = None
+        self._stream = None
         self._lock = threading.Lock()
 
-    def _ensure_pipeline(self):
+    def _ensure_stream(self):
         from app.perception.vision.multicam import build_multicam_pipeline
+        from app.perception.vision.stream import FrameStream
 
         with self._lock:
-            if self._pipeline is None:
+            if self._stream is None:
                 pipeline = build_multicam_pipeline(self.config, mode=self.mode)
-                pipeline.open()
-                self._pipeline = pipeline
-            return self._pipeline
+                stream = FrameStream(
+                    pipeline,
+                    cadence_s=self.config.stream_cadence_s,
+                    stale_ms=self.config.stream_stale_ms,
+                    idle_after_s=self.config.stream_idle_after_s,
+                )
+                # Only publish a started stream: a libcamera refusal on the very
+                # first call must be reported again rather than cached as a
+                # half-open stream that silently returns no frames forever.
+                stream.start()
+                self._stream = stream
+            return self._stream
+
+    @property
+    def stream(self):
+        """The shared capture loop, or None before the first grab."""
+        return self._stream
+
+    def _failed(self, reason: str, roles: dict | None = None) -> dict:
+        stream = self._stream
+        out = {"ok": False, "data": None, "source": "none", "error": reason}
+        if roles is not None:
+            out["roles"] = roles
+        elif stream is not None:
+            out["roles"] = stream.channel_status()
+        return out
 
     def grab(self) -> dict:
         try:
-            pipeline = self._ensure_pipeline()
+            stream = self._ensure_stream()
         except Exception as exc:  # noqa: BLE001 - a dead sensor is a fact to show
-            return {"ok": False, "data": None, "source": "none",
-                    "error": f"camera pipeline unavailable: {type(exc).__name__}: {exc}"}
+            return self._failed(
+                f"camera pipeline unavailable: {type(exc).__name__}: {exc}", {}
+            )
         try:
-            frames = pipeline.grab_role_frames()
-            statuses = pipeline.status()
+            if stream.is_stale():
+                # Either nothing has been captured yet (the loop just started,
+                # or it was idle-paused) or every cached frame is too old to
+                # describe as now. One locked fill, here and now, keeps a
+                # one-shot caller from waiting on the thread and a spoken
+                # question from being answered with the past.
+                stream.capture_once()
+            live = stream.frames()
+            statuses = stream.channel_status()
         except Exception as exc:  # noqa: BLE001
-            return {"ok": False, "data": None, "source": "none",
-                    "error": f"capture raised {type(exc).__name__}: {exc}"}
-        live = {role: frame for role, frame in frames.items() if frame is not None}
+            return self._failed(f"capture raised {type(exc).__name__}: {exc}")
         if not live:
             detail = "; ".join(
                 f"{role}={status.get('state')}"
                 + (f"({status['detail']})" if status.get("detail") else "")
                 for role, status in statuses.items()
             )
-            return {"ok": False, "data": None, "source": "none",
-                    "error": f"no frame from any camera role: {detail or 'no channels'}",
-                    "roles": statuses}
+            return self._failed(
+                f"no frame from any camera role: {detail or 'no channels'}", statuses
+            )
         simulated = all(bool(frame.simulated) for frame in live.values())
         first = next(iter(live.values()))
+        ages = {role: frame.age_ms() for role, frame in live.items()}
+        newest_ms = min(ages.values())
         return {
             "ok": True,
             "width": first.width,
@@ -204,18 +246,23 @@ class RealCamera(Camera):
             "source": "simulated" if simulated else "real",
             "simulated": simulated,
             "roles": statuses,
+            "age_ms": ages,
+            "newest_frame_ms": newest_ms,
+            "stale": newest_ms > stream.stale_ms,
+            "stale_ms": stream.stale_ms,
             "note": ("SIMULATED frames - no real camera produced one"
                      if simulated else "real frames from the wired cameras"),
         }
 
     def close(self) -> None:
         with self._lock:
-            if self._pipeline is not None:
-                try:
-                    self._pipeline.close()
-                except Exception:  # noqa: BLE001 - teardown is best effort
-                    logger.debug("camera teardown raised", exc_info=True)
-                self._pipeline = None
+            stream = self._stream
+            self._stream = None
+        if stream is not None:
+            try:
+                stream.stop()
+            except Exception:  # noqa: BLE001 - teardown is best effort
+                logger.debug("camera teardown raised", exc_info=True)
 
 
 __all__ = [

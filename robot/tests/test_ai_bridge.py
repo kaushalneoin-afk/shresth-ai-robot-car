@@ -119,6 +119,61 @@ def make_analyzer(camera: FakeCamera, client: FakeClient,
     return RuntimeVisionAnalyzer(client=client, camera=camera, **args)  # type: ignore[arg-type]
 
 
+class TestFastTiersWiredIn:
+    """The deterministic tiers sit in front of the VLM in the real analyzer."""
+
+    @staticmethod
+    def _red_swatch() -> Any:
+        image = np.zeros((120, 120, 3), dtype=np.uint8)
+        image[:, :] = (20, 30, 210)  # BGR: red
+        return image
+
+    def test_a_colour_question_is_answered_without_calling_a_model(self) -> None:
+        from app.config.models import VisionConfig
+
+        camera = FakeCamera({"ok": True, "source": "real", "simulated": False,
+                             "stale": False, "newest_frame_ms": 40,
+                             "data": {"human": self._red_swatch()}})
+        client = FakeClient()
+        analyzer = make_analyzer(camera, client,
+                                 vision_config=VisionConfig(enabled=True))
+
+        answer = analyzer.describe_fast("What colour is this?")
+
+        assert answer is not None and answer["tier"] == "colour"
+        assert answer["answer"] == "It looks red."
+        assert answer["confident"] is True
+        assert client.prompts == []
+
+    def test_the_tiers_can_be_switched_off_and_the_vlm_still_answers(
+        self,
+    ) -> None:
+        from app.config.models import VisionConfig
+
+        camera = FakeCamera({"ok": True, "source": "real", "simulated": False,
+                             "data": {"human": self._red_swatch()}})
+        analyzer = make_analyzer(
+            camera, FakeClient(),
+            vision_config=VisionConfig(enabled=True, fast_tiers_enabled=False))
+
+        assert analyzer.describe_fast("What colour is this?") is None
+
+    def test_a_stale_frame_is_refused_by_the_fast_tier_too(self) -> None:
+        from app.config.models import VisionConfig
+
+        camera = FakeCamera({"ok": True, "source": "real", "simulated": False,
+                             "stale": True, "newest_frame_ms": 5000,
+                             "stale_ms": 1500,
+                             "data": {"human": self._red_swatch()}})
+        analyzer = make_analyzer(camera, FakeClient(),
+                                 vision_config=VisionConfig(enabled=True))
+
+        answer = analyzer.describe_fast("What colour is this?")
+
+        assert answer["available"] is False
+        assert "5000 ms old" in answer["reason"]
+
+
 class TestFrameSelection:
     def test_a_person_question_answers_from_the_human_camera(self) -> None:
         camera = FakeCamera({"ok": True, "source": "real", "simulated": False,
@@ -174,6 +229,17 @@ class TestNothingToSee:
         camera = FakeCamera(raises=RuntimeError("libcamera is wedged"))
         with pytest.raises(LookupError, match="libcamera is wedged"):
             make_analyzer(camera, FakeClient()).describe("What is this?")
+
+    def test_an_old_frame_is_refused_not_described_as_now(self) -> None:
+        # The shared stream always has *some* last frame; speaking about one the
+        # camera stopped supplying would report the past as the present.
+        camera = FakeCamera({"ok": True, "source": "real", "stale": True,
+                             "newest_frame_ms": 5000, "stale_ms": 1500,
+                             "data": {"human": frame_array(4)}})
+        client = FakeClient()
+        with pytest.raises(LookupError, match="5000 ms old"):
+            make_analyzer(camera, client).describe("What is this?")
+        assert client.prompts == []
 
     def test_a_missing_camera_controller_is_reported_not_faked(self) -> None:
         analyzer = make_analyzer(FakeCamera(), FakeClient())
@@ -500,10 +566,79 @@ class TestAgentWiring:
         agent = build_agent_for_runtime(self._runtime(None), log=None)
         assert agent._vision is None
 
-    def test_vision_disabled_builds_no_analyzer(self) -> None:
+    def test_no_vlm_and_no_tiers_builds_no_analyzer(self) -> None:
+        # Neither capability is configured: no VLM, and no vision section for the
+        # tiers to read their detector model from.
         runtime = self._runtime(FakeCamera())
         runtime.config.llm = LlmConfig(enabled=True, vision_enabled=False)
         agent = build_agent_for_runtime(runtime, log=None)
+        assert agent._vision is None
+
+
+class TestFastTiersWithoutVlm:
+    """The deterministic tiers are not the vision model's subscriber.
+
+    `llm.vision_enabled: false` is how this bench keeps moondream's ~1.3 GB and
+    its measured 320-406 s looks off a 4 GB board. Gating the whole analyzer on
+    that flag also switched the ONNX detector off, and the turn fell through to a
+    text model that has no camera: measured on the Pi 2026-10-16 it answered
+    "what objects are in front of me?" with "I am in front of you."
+    """
+
+    def _runtime(self, camera: Any, *, vision_enabled: bool,
+                 fast_tiers: bool = True) -> Any:
+        from app.config.models import VisionConfig
+
+        return SimpleNamespace(
+            config=SimpleNamespace(
+                llm=LlmConfig(enabled=True, vision_enabled=vision_enabled),
+                vision=VisionConfig(
+                    enabled=True, fast_tiers_enabled=fast_tiers,
+                    detection_model="onnx",
+                    onnx_model_path="/tmp/yolo11n-does-not-exist.onnx"),
+            ),
+            registry=SimpleNamespace(camera=camera, vision=None, mission=None,
+                                     navigation=None, simulated=False),
+            status=None,
+        )
+
+    def test_the_tiers_are_wired_even_with_the_vision_model_off(self) -> None:
+        agent = build_agent_for_runtime(
+            self._runtime(FakeCamera(), vision_enabled=False), log=None)
+        assert agent._vision is not None
+        assert agent._vision._fast is not None
+
+    def test_a_tier_only_analyzer_never_calls_the_vlm(self) -> None:
+        from app.config.models import VisionConfig
+
+        client = FakeClient()
+        analyzer = RuntimeVisionAnalyzer(
+            client=client, camera=FakeCamera(frame={"ok": True, "source": "real",
+                                                    "data": {"human": frame_array(2)}}),
+            model="moondream",
+            vision_config=VisionConfig(enabled=True, detection_model="onnx",
+                                       onnx_model_path="/tmp/none.onnx"),
+            vlm_enabled=False)
+        with pytest.raises(LookupError, match="vision model is switched off"):
+            analyzer.describe("what is this?")
+        assert client.json_calls == 0
+        assert client.text_calls == 0
+        # Refusing the model does not refuse the tiers.
+        assert analyzer.detector_status()["enabled"] is True
+
+    def test_the_detector_is_reported_as_configured_with_the_vlm_off(self) -> None:
+        # The screen must be able to tell "the detector is here" from "the vision
+        # model is off". Both are true here, and neither is a fault.
+        agent = build_agent_for_runtime(
+            self._runtime(FakeCamera(), vision_enabled=False), log=None)
+        status = agent.detector_facts()
+        assert status["enabled"] is True
+        assert status["configured"] is True
+
+    def test_turning_the_tiers_off_with_no_vlm_wires_nothing(self) -> None:
+        agent = build_agent_for_runtime(
+            self._runtime(FakeCamera(), vision_enabled=False, fast_tiers=False),
+            log=None)
         assert agent._vision is None
 
 

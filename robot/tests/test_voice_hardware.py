@@ -977,6 +977,38 @@ class TestRuntimeVoiceRouting:
         _, replies = self._drive(["shresth go to the kitchen"], submit=submit)
         assert replies == ["I cannot do that. mission refused: unknown"]
 
+    def test_a_motion_refusal_is_spoken_and_never_handed_to_the_model(self) -> None:
+        # The voice path for a robot with no drive system. `motion_refused` is
+        # set by the command guard in `submit()`, not by a keyword match, so this
+        # holds even for a movement request phrased in words the answerer's
+        # regex has never seen. The model is not asked: an assistant that
+        # answers "sure, heading to the dock" has just lied to the operator.
+        from app.ai.answer import MOTION_DISABLED_SPEECH
+        from app.core.commands import CommandKind, CommandResult
+
+        asked: list[str] = []
+
+        class _Worker:
+            last_refusal = ""
+
+            def request(self, text: str, on_sentence=None) -> bool:
+                asked.append(text)
+                return True
+
+        issued: list = []
+
+        def submit(command=None, **payload):
+            issued.append(command)
+            assert command.kind is CommandKind.MISSION
+            return CommandResult(command, ok=False, motion_refused=True,
+                                 detail="vision-only mode has no motor link")
+
+        _, replies = self._drive(["shresth roll towards the shelf"],
+                                 submit=submit, agent_worker=_Worker())
+        assert [c.kind for c in issued] == [CommandKind.MISSION]
+        assert replies == [MOTION_DISABLED_SPEECH]
+        assert asked == []
+
     def test_a_refusal_the_agent_takes_over_is_not_also_read_out(self) -> None:
         from app.core.commands import CommandKind, CommandResult
 

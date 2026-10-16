@@ -380,12 +380,34 @@ class AIAgent:
     def busy(self) -> bool:
         return self._busy
 
+    def detector_facts(self) -> dict[str, Any]:
+        """Fast-tier detector facts, or the reason there are none.
+
+        Reading this must never load a model: the status prober calls it every
+        few seconds and an ONNX session built on that cadence would be a leak.
+        """
+        probe = getattr(self._vision, "detector_status", None)
+        if probe is None:
+            return {"enabled": False, "configured": False, "loaded": False,
+                    "warmed": False,
+                    "error": ("" if self._vision is None
+                              else "this build has no fast vision tiers")}
+        return dict(probe())
+
+    def warm_up_detector(self) -> dict[str, Any]:
+        """Move the one-time detector cost off the first spoken question."""
+        probe = getattr(self._vision, "warm_up_detector", None)
+        if probe is None:
+            return self.detector_facts()
+        return dict(probe())
+
     def status(self) -> dict[str, Any]:
         return {
             "enabled": self.config.enabled,
             "available": self.available,
             "model": self.config.model,
             "vision_enabled": self.config.vision_enabled,
+            "detector": self.detector_facts(),
             "tools_wired": not self.tools.missing(),
             "missing_tools": self.tools.missing(),
             "turns_in_memory": len(self.memory),
@@ -480,7 +502,10 @@ class AIAgent:
 
     def _analyze_scene(self, args: dict[str, Any]) -> dict[str, Any]:
         if not self.config.vision_enabled:
-            raise LookupError("vision is disabled; enable llm.vision_enabled and run vision")
+            raise LookupError(
+                "the vision model is switched off (llm.vision_enabled is false); "
+                "only the deterministic fast tiers can look in this build"
+            )
         if self._vision is None:
             raise LookupError(
                 "no vision analyzer attached (needs a camera and the vision pipeline)"
@@ -642,6 +667,58 @@ class AIAgent:
             self._busy = False
         return reply
 
+    def _look_fast(self, asked: str) -> dict | None:
+        """Try the deterministic vision tiers; None means the VLM must answer.
+
+        A tier that is not available (no detector configured, no frame at all)
+        falls through, because the VLM path is still the working implementation
+        and stays reachable until the fast tiers pass the bench tests. A tier that
+        IS available but refuses - "I cannot see a hand" - is a finished answer:
+        paying five minutes of Moondream for it would be slower, not more true.
+        """
+        describe_fast = getattr(self._vision, "describe_fast", None)
+        if describe_fast is None:
+            return None
+        try:
+            result = describe_fast(asked)
+        except Exception as exc:  # noqa: BLE001 - a tier fault must not eat the turn
+            logger.warning("fast vision tier raised %s; using the vision model",
+                           type(exc).__name__)
+            return None
+        if not isinstance(result, dict) or not result.get("available"):
+            if isinstance(result, dict):
+                logger.info("route=vision tier=%s unavailable (%s)",
+                            result.get("tier"), result.get("reason"))
+            return None
+        return result
+
+    def _fast_reply(self, asked: str, fast: dict, started: float) -> AgentReply:
+        """Speak what a deterministic tier concluded, with its evidence attached."""
+        answer = str(fast.get("answer") or "").strip()
+        if not answer:
+            return self._no_view(str(fast.get("reason") or "the fast tier said nothing"),
+                                 started)
+        if fast.get("simulated"):
+            answer = f"{answer}. That came from a simulated frame, not a real view."
+        confident = bool(fast.get("confident", True))
+        tool = ToolResult(tool="analyze_scene", ok=True, data=fast)
+        logger.info("route=fast-vision tier=%s confident=%s ms=%s ask=%r",
+                    fast.get("tier"), confident, fast.get("elapsed_ms"), asked[:60])
+        self.memory.add_agent(answer, degraded=not confident,
+                              tools=[tool.tool])
+        if self.config.log_conversations and self._log is not None:
+            self._log.append("fast_vision_reply", {
+                "text": answer, "tier": fast.get("tier"),
+                "confident": confident, "elapsed_ms": fast.get("elapsed_ms")})
+        return AgentReply(
+            text=answer,
+            degraded=not confident,
+            reason="" if confident else f"{fast.get('tier')} tier was not confident",
+            tool_results=[tool],
+            latency_s=time.monotonic() - started,
+            model=f"fast-vision:{fast.get('tier')}",
+        )
+
     def _answer_by_looking(self, asked: str, started: float) -> AgentReply | None:
         """Answer a visual question by looking, without consulting the text model.
 
@@ -655,8 +732,20 @@ class AIAgent:
         still falls through to the text model. A failed look is spoken as a failed
         look: the robot never describes a frame it did not receive.
         """
-        if self._vision is None or not self.config.vision_enabled:
+        if self._vision is None:
             return None
+        fast = self._look_fast(asked)
+        if fast is not None:
+            return self._fast_reply(asked, fast, started)
+        if not self.config.vision_enabled:
+            # The tiers could not answer and there is no vision model to ask. The
+            # text model has no camera: measured on this Pi 2026-10-16 it replied
+            # "I am in front of you." to "what objects are in front of me?" and
+            # "the object in front of you is white" with the frame never read.
+            # Falling through to it invented a description, so the turn ends here.
+            return self._no_view(
+                "my fast vision tiers could not answer and the vision model is "
+                "switched off in this build", started)
         logger.info("route=vision model=%s ask=%r",
                     self.config.vision_model or self.config.model, asked[:60])
         self._busy = True

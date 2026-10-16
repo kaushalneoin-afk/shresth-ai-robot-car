@@ -85,6 +85,11 @@ class CommandResult:
     detail: str = ""
     decision: GateDecision | None = None
     plan: dict | None = None
+    # True when the refusal was "this robot has no drive system", not "that
+    # request was invalid". The voice path speaks the motion refusal out loud for
+    # this outcome instead of handing the turn to the language model, which is
+    # the one path that could otherwise promise movement it cannot perform.
+    motion_refused: bool = False
 
 
 class CommandValidator:

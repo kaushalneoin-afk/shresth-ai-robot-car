@@ -348,6 +348,8 @@ class RuntimeVisionAnalyzer:
         num_ctx: int = 2048,
         structured_output: bool = True,
         keep_alive: str = "",
+        vision_config: Any = None,
+        vlm_enabled: bool = True,
     ) -> None:
         assert_no_motor_path(client, camera)
         self._client = client
@@ -365,6 +367,58 @@ class RuntimeVisionAnalyzer:
         # moondream returned a bare bounding-box list with no answer text at all,
         # so a small plain-answer model must be asked in plain words instead.
         self._structured = bool(structured_output)
+        # Whether the VLM may be asked at all. On this 4 GB board the operator
+        # keeps `llm.vision_enabled` false precisely because a resident vision
+        # model costs ~1.3 GB and 320-406 s per look (measured 2026-10-16), while
+        # the ONNX fast tiers cost 33-920 ms and no RAM beyond themselves. The
+        # tiers and the VLM are therefore separate capabilities: this object can
+        # be built for the tiers alone, and then a look must refuse rather than
+        # silently reach for a model the operator switched off.
+        self._vlm_enabled = bool(vlm_enabled)
+        self._vision_config = vision_config
+        self._fast_enabled = bool(getattr(vision_config, "fast_tiers_enabled", True))
+        self._fast: Any = None
+        if vision_config is not None and self._fast_enabled:
+            from app.perception.vision.tiers import FastVision
+
+            # Bounded questions (fingers, colour, person, objects) are answered
+            # from the shared frame stream in 33-770 ms. Measured on this Pi
+            # 2026-10-16: the same questions through Moondream cost 320-406 s.
+            self._fast = FastVision(self._grab, config=vision_config,
+                                    deadline_s=float(getattr(
+                                        vision_config, "fast_tier_deadline_s", 2.5)))
+
+    def describe_fast(self, asked: str) -> dict | None:
+        """Answer a bounded visual question without a model, or return None.
+
+        None means "this needs the language model" (an open-ended question, or a
+        tier whose tool is not configured), so the caller can still fall through.
+        A confident `False` with `available` True is a real answer that happens to
+        be a refusal, and must be spoken as one instead of paying for a VLM.
+        """
+        if self._fast is None:
+            return None
+        answer = self._fast.answer(asked)
+        return answer.as_dict() if answer is not None else None
+
+    def detector_status(self) -> dict[str, Any]:
+        """Fast-tier detector facts for the status screen. Loads nothing."""
+        if self._fast is None:
+            return {"enabled": False, "configured": False, "loaded": False,
+                    "warmed": False,
+                    "error": ("" if not self._fast_enabled
+                              else "fast tiers disabled in the vision config")}
+        status = self._fast.detector_status()
+        status["enabled"] = True
+        return status
+
+    def warm_up_detector(self) -> dict[str, Any]:
+        """Pay the one-time detector cost before any question asks for it."""
+        if self._fast is None:
+            return self.detector_status()
+        status = self._fast.warm_up_detector()
+        status["enabled"] = True
+        return status
 
     def _grab(self, preferred: str | None = None) -> tuple[Any, str, bool]:
         """Return (pixel array, role label, simulated) from one live frame.
@@ -391,6 +445,14 @@ class RuntimeVisionAnalyzer:
             raise LookupError(
                 f"{frame.get('source') or 'camera'} backend returned no pixels"
                 + (f" ({frame.get('note')})" if frame.get("note") else ""))
+        if frame.get("stale"):
+            # The capture loop keeps the newest frame it has, so an old one is
+            # always available. Describing it would report the past as the
+            # present, which is the one thing a spoken visual answer must not do.
+            raise LookupError(
+                f"newest frame is {int(frame.get('newest_frame_ms') or 0)} ms old,"
+                f" past the {int(frame.get('stale_ms') or 0)} ms limit"
+            )
         order = [preferred] if preferred else []
         order += [r for r in self.ROLE_ORDER if r != preferred]
         role = next((r for r in order if r in arrays), sorted(arrays)[0])
@@ -434,6 +496,11 @@ class RuntimeVisionAnalyzer:
     _PLAIN_RETRY_MIN_S = 15.0
 
     def describe(self, question: str, *, max_tokens: int = 200) -> dict[str, Any]:
+        if not self._vlm_enabled:
+            raise LookupError(
+                "the vision model is switched off (llm.vision_enabled is false), "
+                "so only the deterministic fast tiers can answer"
+            )
         # Both eyes are wired; a question picks which one answers. Pointing at the
         # floor goes to the ground camera, anything else - a face, a hand held up
         # - goes to the one that looks at the operator.
@@ -706,14 +773,21 @@ def build_agent_for_runtime(
     registry: ControllerRegistry = runtime.registry
     state_dir = resolve_state_dir()
 
-    if vision_analyzer is None and config.vision_enabled:
+    vision_config = getattr(runtime.config, "vision", None)
+    # The deterministic tiers are a separate capability from the VLM. Gating the
+    # whole analyzer on `llm.vision_enabled` meant that switching the expensive
+    # model off also switched off the ONNX detector: measured on this Pi
+    # 2026-10-16, "what objects are in front of me?" then fell through to a text
+    # model with no camera, which answered "I am in front of you."
+    fast_tiers = bool(getattr(vision_config, "fast_tiers_enabled", False))
+    if vision_analyzer is None and (config.vision_enabled or fast_tiers):
         # Both hardware modes build a camera controller; only simulation builds a
         # vision controller. Wiring this to `registry.vision` meant the robot
         # answered "I have no camera" on the bench with two live cameras attached.
         camera = registry.camera
         if camera is None:
             logger.warning(
-                "llm.vision_enabled is set but no camera controller is present; "
+                "vision is asked for but no camera controller is present; "
                 "analyze_scene and follow_person will report unavailable"
             )
         else:
@@ -726,6 +800,11 @@ def build_agent_for_runtime(
                 num_ctx=config.num_ctx,
                 structured_output=config.vision_structured_output,
                 keep_alive=config.vision_keep_alive,
+                vlm_enabled=bool(config.vision_enabled),
+                # Test harnesses hand this function a stub runtime, and a stub
+                # without a vision section must not be a reason to lose the
+                # camera: the tiers simply stay off when there is no config.
+                vision_config=vision_config,
             )
 
     if web_search is None and config.web_search_enabled:

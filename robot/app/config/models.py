@@ -234,10 +234,31 @@ class VisionConfig(BaseModel):
     height: int = 480
     fps: int = 15
     exposure_us: int = 0  # 0 = auto; >0 = fixed (matches camera hardware)
-    detection_model: str = "simulated"  # simulated | motion
+    detection_model: str = "simulated"  # simulated | motion | onnx
     confidence_threshold: float = 0.4
+    # Fast-path object detector: a COCO nano model on ONNX Runtime's CPU
+    # provider. Measured on the Pi 2026-10-16: ~767 ms per 640px frame at two
+    # intra-op threads, ~0.2 s to load the session. Missing model/runtime is
+    # reported as unavailable, never silently replaced by the simulated blob.
+    onnx_model_path: str = ""
+    detection_input_size: int = 640
+    detection_threads: int = 2
     scene_interval_s: float = 1.0
     reconnect_attempts: int = 3
+    # Continuous capture: one background grab loop shared by every consumer, so
+    # a spoken question never reopens the camera. Measured on the Pi 2026-10-16:
+    # grabbing both roles serially costs ~190 ms (USB 121 ms median, CSI 66 ms),
+    # so a 0.5 s cadence is the fastest useful loop without making the capture
+    # thread steady heat on a passively cooled board.
+    stream_cadence_s: float = 0.5
+    stream_stale_ms: int = 1500
+    stream_idle_after_s: float = 30.0
+    # Deterministic answer tiers (app.perception.vision.tiers): fingers, colour,
+    # person and objects are answered from the shared stream in 33-770 ms instead
+    # of 320-406 s with Moondream. Switching this off returns every visual
+    # question to the VLM, which is the behaviour that shipped before.
+    fast_tiers_enabled: bool = True
+    fast_tier_deadline_s: float = 2.5
     human_camera: CameraRoleConfig = Field(default_factory=CameraRoleConfig)
     ground_camera: CameraRoleConfig = Field(default_factory=CameraRoleConfig)
 
@@ -528,7 +549,7 @@ class RobotConfig(BaseModel):
     refuse work; flipping it off is an explicit, reviewed act.
     """
 
-    mode: Literal["dev", "simulation", "hardware-test"] = "dev"
+    mode: Literal["dev", "simulation", "hardware-test", "vision-only"] = "dev"
     platform: str = "pi4"
     robot_name: str = "SHRESTH AI"
     vendor: str = "NKSTECH"

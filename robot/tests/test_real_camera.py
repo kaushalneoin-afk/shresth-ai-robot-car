@@ -3,9 +3,16 @@
 These run on any host (picamera2 is never imported) because the honesty of the
 Cameras row depends on the labels this class puts on frames, not on a sensor
 being attached.
+
+The class now owns one `FrameStream` (a single capture thread that every
+consumer reads from), so these tests also pin the contract the stream relies
+on: `channel(role).grab()`, opened exactly once, with the frame timestamp
+carried through to `age_ms` / `stale`.
 """
 
 from __future__ import annotations
+
+import time
 
 import pytest
 
@@ -17,19 +24,37 @@ from app.hardware.real.backends import RealCamera
 _BUILD = "app.perception.vision.multicam.build_multicam_pipeline"
 
 
+def _now_ms() -> int:
+    return int(time.monotonic() * 1000)
+
+
 class _Frame:
-    def __init__(self, simulated: bool, width: int = 640, height: int = 480) -> None:
+    def __init__(self, simulated: bool, width: int = 640, height: int = 480,
+                 age_ms: int = 0) -> None:
         self.simulated = simulated
         self.width = width
         self.height = height
         self.array = f"pixels-{simulated}"
-        self.timestamp_ms = 0
+        # Same clock the real Frame uses: monotonic milliseconds.
+        self.timestamp_ms = _now_ms() - age_ms
+
+
+class _Channel:
+    def __init__(self, pipeline: _Pipeline, role: str) -> None:
+        self._pipeline = pipeline
+        self.role = role
+        self.grabs = 0
+
+    def grab(self) -> _Frame | None:
+        self.grabs += 1
+        return self._pipeline.frames[self.role]
 
 
 class _Pipeline:
     def __init__(self, frames: dict[str, _Frame | None],
                  statuses: dict[str, dict] | None = None) -> None:
-        self._frames = frames
+        self.frames = frames
+        self.channels = {role: _Channel(self, role) for role in frames}
         self._statuses = statuses or {
             role: {"role": role, "state": "ok" if frame else "failed",
                    "detail": "" if frame else "no frame after reconnect attempts"}
@@ -37,18 +62,26 @@ class _Pipeline:
         }
         self.closed = False
         self.opened = False
+        self.open_calls = 0
 
     def open(self) -> None:
         self.opened = True
+        self.open_calls += 1
 
     def close(self) -> None:
         self.closed = True
 
-    def grab_role_frames(self) -> dict:
-        return dict(self._frames)
+    def channel(self, role: str) -> _Channel:
+        return self.channels[role]
 
     def status(self) -> dict:
         return dict(self._statuses)
+
+
+def _camera_with(pipe: _Pipeline, monkeypatch: pytest.MonkeyPatch,
+                 **config_overrides) -> RealCamera:
+    monkeypatch.setattr(_BUILD, lambda *a, **k: pipe)
+    return RealCamera(VisionConfig(**config_overrides), mode="hardware-test")
 
 
 @pytest.fixture
@@ -57,8 +90,8 @@ def camera() -> RealCamera:
 
 
 def test_construction_opens_nothing(camera: RealCamera) -> None:
-    # Boot must never wait on libcamera: the pipeline is built on first grab.
-    assert camera._pipeline is None
+    # Boot must never wait on libcamera: the stream is built on first grab.
+    assert camera._stream is None
 
 
 def test_real_frames_are_labelled_real(
@@ -126,9 +159,28 @@ def test_pipeline_failure_is_a_frame_error_not_a_crash(
     assert frame["source"] == "none"
 
 
-def test_close_is_safe_without_a_pipeline(camera: RealCamera) -> None:
+def test_a_failed_open_is_not_cached_as_a_dead_camera(
+    camera: RealCamera, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The stream is only published once it has started, so a transient libcamera
+    # refusal is retried instead of serving "no frame" forever.
+    calls = {"n": 0}
+    pipe = _Pipeline({"human": _Frame(False), "ground": _Frame(False)})
+
+    def _build(*_a, **_k):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("libcamera busy")
+        return pipe
+
+    monkeypatch.setattr(_BUILD, _build)
+    assert camera.grab()["ok"] is False
+    assert camera.grab()["ok"] is True
+
+
+def test_close_is_safe_without_a_stream(camera: RealCamera) -> None:
     camera.close()
-    assert camera._pipeline is None
+    assert camera._stream is None
 
 
 def test_close_releases_the_pipeline(
@@ -140,7 +192,71 @@ def test_close_releases_the_pipeline(
     camera.grab()
     camera.close()
     assert pipe.closed is True
-    assert camera._pipeline is None
+    assert camera._stream is None
+
+
+def test_cameras_are_opened_once_not_per_question(
+    monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pipe = _Pipeline({"human": _Frame(False), "ground": _Frame(False)})
+    camera = _camera_with(pipe, monkeypatch, stream_cadence_s=60.0)
+    for _ in range(4):
+        assert camera.grab()["ok"] is True
+    assert pipe.open_calls == 1
+
+
+def test_reading_grabs_never_reopen_or_recapture(
+    monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A spoken question must not wait on the sensor: once the cache holds a
+    # fresh frame, further grabs read it. The slow cadence means the capture
+    # thread itself is idle for the rest of the test, so the counts are stable.
+    pipe = _Pipeline({"human": _Frame(False), "ground": _Frame(False)})
+    camera = _camera_with(pipe, monkeypatch, stream_cadence_s=60.0)
+    assert camera.grab()["ok"] is True
+    time.sleep(0.05)
+    before = {role: channel.grabs for role, channel in pipe.channels.items()}
+    for _ in range(3):
+        assert camera.grab()["ok"] is True
+    assert {role: channel.grabs for role, channel in pipe.channels.items()} == before
+
+
+def test_a_recovered_camera_is_believed_again(
+    monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A cache that is empty or too old is refreshed, so a camera that comes
+    # back is trusted on the next question instead of staying "no frame".
+    pipe = _Pipeline({"human": None, "ground": None})
+    camera = _camera_with(pipe, monkeypatch, stream_cadence_s=60.0)
+    assert camera.grab()["ok"] is False
+    pipe.frames.update({"human": _Frame(False), "ground": _Frame(False)})
+    frame = camera.grab()
+    assert frame["ok"] is True
+    assert frame["source"] == "real"
+
+
+def test_a_frame_older_than_the_limit_is_marked_stale(
+    monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Truthfulness rule: an old observation may be handed over, but never as a
+    # current one, so the flag has to travel with the pixels.
+    pipe = _Pipeline({"human": _Frame(False, age_ms=5000),
+                      "ground": _Frame(False, age_ms=5000)})
+    camera = _camera_with(pipe, monkeypatch, stream_cadence_s=60.0)
+    frame = camera.grab()
+    assert frame["ok"] is True
+    assert frame["stale"] is True
+    assert frame["newest_frame_ms"] >= 5000
+
+
+def test_a_fresh_frame_is_not_marked_stale(
+    monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pipe = _Pipeline({"human": _Frame(False, age_ms=100)})
+    camera = _camera_with(pipe, monkeypatch, stream_cadence_s=60.0)
+    frame = camera.grab()
+    assert frame["stale"] is False
+    assert frame["age_ms"]["human"] < camera.config.stream_stale_ms
 
 
 def test_statusboard_reports_a_real_frame_as_ok() -> None:

@@ -32,7 +32,11 @@ class VisionPipeline:
         self.config = config
         self._camera = build_camera_backend(config)
         self.detector: Detector = detector_from_config(
-            config.detection_model, config.confidence_threshold
+            config.detection_model,
+            config.confidence_threshold,
+            onnx_model_path=config.onnx_model_path,
+            input_size=config.detection_input_size,
+            threads=config.detection_threads,
         )
         self.tracker = Tracker()
         self.counter = ObjectCounter()

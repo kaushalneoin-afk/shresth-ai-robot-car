@@ -71,6 +71,10 @@ class ControllerRegistry:
     vision: VisionController | None = None
     bus: EventBus = field(default_factory=EventBus)
     simulated: bool = True
+    # False in vision-only: no controller was contacted, so no motion path
+    # exists in this process. Kept separate from `simulated`, which would read
+    # as "a mock chassis is standing in for the real one".
+    motion_available: bool = True
 
     _controllers: list[Controller] = field(init=False, repr=False)
 
@@ -126,10 +130,16 @@ class ControllerRegistry:
         self.stop()
 
     def backends(self) -> dict[str, str]:
-        return {c.name: ("sim" if c.simulated else "real") for c in self._controllers}
+        # "absent" is the state that matters most on a bench: it tells the
+        # operator the device was never contacted, which is neither "sim" (a mock
+        # is answering) nor "real" (hardware is answering).
+        return {c.name: ("absent" if not c.available
+                         else "sim" if c.simulated else "real")
+                for c in self._controllers}
 
     def __str__(self) -> str:
-        return f"simulated={self.simulated} backends={self.backends()}"
+        return (f"simulated={self.simulated} motion_available={self.motion_available} "
+                f"backends={self.backends()}")
 
 
 def _simulated_esp32_and_motor(
@@ -263,6 +273,78 @@ def _real_controllers(
     )
 
 
+def _vision_only_controllers(
+    config: RobotConfig,
+    hardware: HardwareBundle,
+    bus: EventBus,
+    state_dir: Path,
+) -> ControllerRegistry:
+    """Composition root for vision-only: real camera and AI, no drive system.
+
+    The camera controller is the same real one hardware-test uses, because the
+    glass is genuinely there. Everything that would talk to the ESP32 is a
+    `Disabled*` controller that refuses or reports unknown, so the mission
+    planner, the voice path and the touchscreen all meet the same honest "no
+    controller" answer. No simulated backend is constructed here: a mock battery
+    or mock sonar would put invented numbers on the status screen, which is the
+    exact thing AGENTS.md rule 2 forbids.
+
+    Navigation and missions are `Disabled*` too, and that is the safety
+    difference from the first version of this mode. Wiring the `Sim*` pair here
+    meant a real planner still produced a real route and a real mission record,
+    and the only thing standing between that and the wire was the gate's refusal
+    - so a mis-worded request could be *planned* by a mode that has no chassis.
+    The disabled pair refuses before a plan exists.
+    """
+    from app.controllers.disabled import (
+        DisabledBatteryController,
+        DisabledEsp32Controller,
+        DisabledMissionController,
+        DisabledMotorController,
+        DisabledNavigationController,
+        DisabledUltrasonicController,
+    )
+    from app.controllers.real import RealCameraController
+    from app.hardware.real import require_hardware_host
+
+    require_hardware_host("vision-only controllers")
+
+    camera = RealCameraController(hardware.camera) if hardware.camera else None
+    motor = DisabledMotorController()
+    ultrasonic = DisabledUltrasonicController(hardware.ultrasonic)
+    battery = DisabledBatteryController(hardware.battery)
+    esp32 = DisabledEsp32Controller()
+    navigation = DisabledNavigationController(motor)
+
+    from app.ai.intent import DEFAULT_INTENT_PROCESSOR
+    from app.ai.ollama_client import OllamaClient
+
+    mission = DisabledMissionController()
+    ai = SimAIController(DEFAULT_INTENT_PROCESSOR, ollama=OllamaClient(timeout_s=5.0))
+
+    logger.warning(
+        "vision-only controllers wired: camera=%s, motor/esp32/ultrasonic/battery "
+        "absent (no ESP32 link). Motion is unavailable.",
+        "RealCameraController" if camera else "off",
+    )
+    return ControllerRegistry(
+        motors=motor,
+        ultrasonic=ultrasonic,
+        battery=battery,
+        camera=camera,
+        audio=SimAudioController(),
+        display=SimDisplayController(),
+        esp32=esp32,
+        navigation=navigation,
+        mission=mission,
+        ai=ai,
+        vision=None,
+        bus=bus,
+        simulated=False,
+        motion_available=False,
+    )
+
+
 def build_controllers(
     config: RobotConfig,
     hardware_config: HardwareConfig,
@@ -272,14 +354,15 @@ def build_controllers(
 ) -> ControllerRegistry:
     """Composition root. Simulated in dev/simulation; real in hardware-test."""
     mode = RobotMode(config.mode)
+    effective_bus = bus if bus is not None else EventBus()
+    if mode is RobotMode.VISION_ONLY:
+        return _vision_only_controllers(config, hardware, effective_bus,
+                                        Path(state_dir))
     if mode.is_hardware:
         from app.hardware.real import check_device
 
         check_device(hardware_config.controller.uart_port, "ESP32 serial link")
-        effective_bus = bus if bus is not None else EventBus()
         return _real_controllers(config, hardware, effective_bus, Path(state_dir))
-
-    effective_bus = bus if bus is not None else EventBus()
 
     esp32, motor, _context = _simulated_esp32_and_motor(config, hardware)
     ultrasonic = SimUltrasonicController(hardware.ultrasonic)

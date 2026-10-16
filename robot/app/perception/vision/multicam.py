@@ -25,6 +25,7 @@ from collections import deque
 from enum import Enum
 
 from app.config.models import CameraRoleConfig, VisionConfig
+from app.core.modes import REAL_PERCEPTION_MODES
 from app.perception.vision.camera import (
     CameraBackend,
     Frame,
@@ -239,10 +240,13 @@ class MultiCameraPipeline:
         self.config = config
         self.mode = str(mode or "dev").strip().lower()
         self.cameras = list(cameras) if cameras is not None else list_libcamera_cameras()
-        # Real hardware is opened ONLY in hardware-test (AGENTS.md rule 3). In
-        # dev/simulation every channel is a clearly-labelled simulated source,
-        # even when cameras are physically present.
-        self._use_real = self.mode == "hardware-test"
+        # Real hardware is opened ONLY in the modes that have real perception
+        # devices (AGENTS.md rule 3). In dev/simulation every channel is a
+        # clearly-labelled simulated source, even when cameras are physically
+        # present. `vision-only` is in the real list because it has working
+        # cameras and no ESP32: gating on hardware-test alone made it read
+        # synthetic pixels off live glass.
+        self._use_real = self.mode in REAL_PERCEPTION_MODES
         self.channels: dict[str, CameraChannel] = {
             role: self._build_channel(role) for role in ROLE_NAMES
         }
@@ -322,8 +326,9 @@ def build_multicam_pipeline(
 ) -> MultiCameraPipeline:
     """Entry point: role-aware multi-camera capture over a VisionConfig.
 
-    `mode` gates hardware access (AGENTS.md rule 3): only `hardware-test` may
-    build real backends; dev / simulation always produce labelled simulated
+    `mode` gates hardware access (AGENTS.md rule 3): only the modes listed in
+    `REAL_PERCEPTION_MODES` (`hardware-test`, `vision-only`) may build real
+    capture backends; dev / simulation always produce labelled simulated
     channels even when cameras are physically present.
     """
     return MultiCameraPipeline(config, cameras=cameras, mode=mode)

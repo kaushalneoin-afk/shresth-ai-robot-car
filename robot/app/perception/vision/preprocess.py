@@ -21,6 +21,28 @@ def resize(frame, width: int, height: int):
     return np.ascontiguousarray(frame[rows[:, None], cols])
 
 
+def downsample(frame, max_side: int):
+    """Shrink so the longer edge is at most `max_side`, keeping the aspect.
+
+    Colour and silhouette questions do not need every pixel: sampling a
+    640x480 frame at 320x240 costs a quarter of the work and the answer is the
+    same. Returns the input unchanged when it is already small enough.
+    """
+    import numpy as np
+
+    if frame is None or max_side <= 0:
+        return frame
+    arr = np.asarray(frame)
+    if arr.ndim < 2:
+        return frame
+    src_h, src_w = arr.shape[0], arr.shape[1]
+    longest = max(src_h, src_w)
+    if longest <= max_side:
+        return arr
+    scale = max_side / float(longest)
+    return resize(arr, max(1, int(round(src_w * scale))), max(1, int(round(src_h * scale))))
+
+
 def to_gray(frame):
     """Luma approximation: (R*0.299 + G*0.587 + B*0.114), uint8 HxW."""
     import numpy as np
@@ -52,4 +74,4 @@ def normalize_uint8(frame, out_range: tuple[int, int] = (0, 255)) -> object:
     return arr.clip(low, high).astype(np.uint8)
 
 
-__all__ = ["normalize_uint8", "resize", "to_gray"]
+__all__ = ["downsample", "normalize_uint8", "resize", "to_gray"]

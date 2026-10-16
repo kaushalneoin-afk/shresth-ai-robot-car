@@ -179,14 +179,29 @@ class MotionDetector(Detector):
 
 
 def detector_from_config(
-    model_name: str, confidence_threshold: float = 0.4
+    model_name: str,
+    confidence_threshold: float = 0.4,
+    *,
+    onnx_model_path: str = "",
+    input_size: int = 640,
+    threads: int = 2,
 ) -> Detector:
-    """Model registry: `simulated` (default) or `motion`. Extensible."""
+    """Model registry: `simulated` (default), `motion`, or `onnx`. Extensible."""
     name = (model_name or "simulated").lower()
     if name == "motion":
         return MotionDetector()
     if name == "simulated":
         return ActiveDetector(n_blobs=1)
+    if name in ("onnx", "yolo", "yolo11n", "yolov8n"):
+        # Imported lazily: the runtime is only present on the Pi path.
+        from app.perception.vision.onnxdetect import OnnxDetector
+
+        if not onnx_model_path:
+            raise ValueError("detection_model 'onnx' needs vision.onnx_model_path")
+        return OnnxDetector(
+            onnx_model_path, input_size=input_size, conf_thr=confidence_threshold,
+            threads=threads,
+        )
     raise ValueError(f"unknown detection model: {model_name!r}")
 
 

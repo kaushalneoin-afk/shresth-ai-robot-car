@@ -2684,3 +2684,591 @@ it.
 reboot-then-read test of the new persistent journal (that needs the board
 restarted, which is the owner's call), and anything at all about the physical
 robot while it was offline.
+
+## Session 2026-10-16 10:25-11:50 - the real-time vision redesign starts: one shared capture stream, measured on the board
+
+Motors and the ultrasonic array stay on hold; everything below is perception,
+voice and routing.
+
+### Why the old camera path was wrong - found by reading the code, proven on the hardware
+
+`RealCamera.grab()` already kept one lazily opened multicam pipeline, so
+"the camera is reopened for every utterance" was **not** the defect. The defect
+was that every consumer (the vision bridge and the UI status prober thread)
+called `pipeline.grab_role_frames()` itself, from its own thread, with no
+serialisation - and two concurrent openers of the same USB sensor have wedged
+this board before.
+
+### What ships instead: `app/perception/vision/stream.py`
+
+One `FrameStream`, one thread, one pipeline. It opens the cameras once, grabs
+serially under a lock, keeps only the newest frame per role with the monotonic
+timestamp it was captured at, pauses capturing when nobody has looked for
+`stream_idle_after_s`, and never substitutes another role's frame.
+`RealCamera` is now the single owner; `grab()` reads the cache and does one
+locked synchronous fill only when the cache is empty or too old. The frame dict
+gained `age_ms`, `newest_frame_ms`, `stale` and `stale_ms`; the consumers that
+must not speak about the past (`app/ai/bridge.py`, `app/ui/feed.py`) refuse a
+stale frame instead of describing it.
+
+Tunables (all measured, in `configs/robot.default.yaml`):
+`stream_cadence_s: 0.5`, `stream_stale_ms: 1500`, `stream_idle_after_s: 30.0`.
+
+### VERIFIED on KRPtech with both cameras wired - `scripts/vision_stream_probe.py`
+
+```
+mode=hardware-test vision.enabled=True cadence=0.5s stale=1500ms idle=30.0s
+before: temp=75.9'C mem=3272 MB cpu=0.99
+[1] first grab (opens cameras): 1360.1 ms -> source=real simulated=False
+    stale=False newest=1ms ages={'human': 11, 'ground': 1} roles=human:ok, ground:ok
+[2] 12 sequential grabs: median 0.36 ms, max 1.57 ms, stream captures since first grab: 2
+[3] 3 concurrent readers for 4.0s: 0 errors; stream still works -> source=real
+    simulated=False stale=False newest=163ms ages={'human': 179, 'ground': 163}
+    roles=human:ok, ground:ok
+[4] capture thread stopped, then waited past the limit: source=real
+    simulated=False stale=False newest=0ms ages={'human': 659, 'ground': 0}
+[5] final: captures=24 last_error=- temp=74.5'C mem=3202 MB, closed cleanly
+```
+
+Read that as: camera bring-up is a one-time 1.36 s paid by the first look, **not**
+by every question; a question after that costs 0.36 ms median to obtain pixels;
+three readers hammering the same USB + CSI pair for 4 s produced zero errors and
+zero stalls; and a stopped stream still hands out real frames labelled with their
+true age instead of claiming a live capture.
+
+### Suites actually run for this change
+
+Dev host: `ruff check app tests scripts` clean, `pytest -q` -> **995 passed,
+9 skipped** (skips are AF_UNIX/pygame, Windows). Pi: `pytest tests/test_real_camera.py
+tests/test_frame_stream.py tests/test_ai_bridge.py tests/test_ui_status.py -q` ->
+**123 passed** on the deployed tree under the Pi's own venv.
+
+### The fast vision tiers already measured on this board (same session, earlier)
+
+Capture: USB `human` median 121.3 ms (8.24 fps), CSI `ground` median 66.5 ms
+(15.04 fps), 0 failures at 640x480. Colour read (dominant hue, downsampled to
+320 px): **34.8 ms**. Hand/finger read (skin mask + run profile, smoothed over
+recent frames): **32.8 ms**. Object/person detector: `yolo11n.onnx` on ONNX
+Runtime CPU, 640 px, 2 intra-op threads - median **767 ms** per real frame,
+session load 0.21 s. Moondream on the same class of frame: **320-406 s**, which
+is what this redesign is replacing for bounded questions.
+
+Rejected with measurements, not opinion: MediaPipe (no aarch64 wheel for this
+interpreter - the Pi runs Python 3.13.5, wheels are cp38-cp312), `cv2.dnn` at
+320 px (DFL reshape assertion), and the public int8 export (every class score
+exactly 0.0).
+
+### NOT verified yet
+
+The live service still runs `detection_model: simulated` with
+`onnx_model_path: ""`, so none of the fast tiers reach the microphone until that
+is switched on and re-measured end to end; `models/yolo11n.onnx` (10,720,346
+bytes) is on the device but is not in git and must not be. Skin-colour ranges
+have only been tested against synthetic hands, never a real hand at this bench;
+the >=30-case acceptance matrix is unrun; open-ended VQA still falls back to
+Moondream.
+
+## Session 2026-10-16 11:55-12:35 - fast tiers run on real frames, measured
+
+Deploy note first, because it corrected an earlier diagnosis: the board did
+**not** crash or reset when `192.168.1.62` stopped answering. `uptime` showed
+**2 h 20 m** (booted ~09:37), `NetworkManager` held the same lease since
+**01:01:49** with no deactivation, and `sshd` was active. The broken path was
+the Windows host's IPv4 route. `KRPtech.local` (mDNS to IPv6 link-local) kept
+working and was used for every command below, so **the Pi must be addressed as
+`KRPtech.local` when its IPv4 address goes dark from this laptop.**
+
+`vcgencmd get_throttled` read `0xf0000`: bits 16-19 latched (under-voltage, ARM
+clock capped, throttled, and hot **have occurred**) with the low nibble clear,
+so nothing was actively limited at the time. That is history, not a current
+fault, and it is consistent with the 86.7 C max recorded earlier.
+
+### Files committed to the device
+
+17 files were staged, diffed against the deployed copy, backed up as
+`.bak-<timestamp>`, then committed and `py_compile`d. 10 were already
+identical. The only YAML change was additive (the `fast_tiers_enabled` and
+`fast_tier_deadline_s` keys); the live `detection_model: simulated` and
+`onnx_model_path: ""` values were left untouched on purpose.
+
+### Pi-side test run
+
+`venv/bin/python -m pytest -q` over `test_vision_tiers.py`,
+`test_ai_bridge.py`, `test_ai_agent.py`, `test_frame_stream.py`,
+`test_real_camera.py`, `test_finger_counting.py`, `test_colour_reader.py`,
+`test_onnx_detector.py` -> **330 passed in 14.28 s** at 72.0 C.
+
+### First real-frame answers through the shipping tier path
+
+`scripts/vision_tier_questions.py --model models/yolo11n.onnx` drives
+`RealCamera -> FrameStream -> RuntimeVisionAnalyzer.describe_fast` with **no
+Ollama client at all**, so a tier that needs the VLM must report falling
+through instead of inventing an answer. `--model` overrides the detector
+in-process; the device config was not edited.
+
+Both cameras opened and reported `source=real stale=False roles=['ground',
+'human']`. Timings as reported by the tiers themselves:
+
+| tier | n | median | max | answer on an empty bench |
+|---|---|---|---|---|
+| colour | 2 | **34 ms** | 35 ms | "It looks white." |
+| fingers | 2 | **204 ms** | 206 ms | "I cannot see a hand." |
+| person | 5 | **831 ms** | 4366 ms | "I cannot see a person in that." |
+| objects | 4 | **920 ms** | 1154 ms | "I cannot make out anything I recognise in that." |
+| open-ended | 2 | - | - | correctly fell through to the VLM path |
+
+The 4366 ms and 4125 ms outliers are the **one-time detector build**, not steady
+state: the person tier is the first question to touch the detector, so it absorbs
+`detector_from_config` plus the first-inference warm-up. Re-running person five
+times gave median 831 ms with a single 4.4 s first call, while objects (already
+warm) ran 920 ms. Session load alone was previously measured at 0.21 s, so most
+of that warm-up is ONNX Runtime's first execution. The consequence for the
+shipping path: the **first** object or person question after a service restart
+costs roughly 4 s, every one after it costs about 1 s.
+
+So against the brief's sub-second-to-~2 s benchmark goal, colour, fingers and
+warm detector queries now land **inside** the window on this board, versus
+Moondream's measured 320-406 s on the same frame.
+
+Resources during the run: temperature 72.5 -> 76.4 C, MemAvailable 3269 -> 3122
+MB on the first pass and 3265 -> 3060 MB on the second, 42 and 30 stream captures
+respectively.
+
+### Still NOT verified after this session
+
+- **Accuracy against ground truth.** Nothing was in front of either camera for
+  any of these runs, so every answer above is an honest negative. Latency is
+  measured; correctness is not. A hand at this bench, an object, and a person in
+  view are all still required.
+- The live service config remains `detection_model: simulated`; the numbers
+  above came from a probe process, not from `shresth-robot`.
+- Skin-colour ranges against a real hand, poor lighting, blur, and occlusion.
+- Open-ended VQA is unchanged (Moondream, 320-406 s) - section C has not started.
+- The >=30-case acceptance matrix (section E) is unrun.
+- `shresth-robot` still shows `NRestarts=1280` from the absent `/dev/esp32`;
+  unrelated to vision and untouched.
+
+## Session 2026-10-16 12:20-12:30 - ONNX detection enabled on the live device
+
+### The interpreter problem found before any restart
+
+`shresth-robot.service` runs `/usr/bin/python3 -m app.main` from
+`/home/krptech/piebot` with `ROBOT_MODE=hardware-test`. That system interpreter
+has `cv2`, `numpy` and `pydantic` but **not** `onnxruntime`, while
+`venv/bin/python` has `onnxruntime` but **not** `sounddevice`. So simply writing
+`detection_model: onnx` into the config would have degraded silently to the
+"detector unavailable" fall-through, i.e. back to Moondream.
+
+Resolution chosen by the operator: install into the user-site of the interpreter
+the service already uses, so no system package and no interpreter switch is
+touched.
+
+`/usr/bin/python3 -m pip install --user --break-system-packages onnxruntime`
+-> `onnxruntime-1.31.0 protobuf-7.36.2 flatbuffers-25.12.19` into
+`/home/krptech/.local/lib/python3.13/site-packages` (that directory already held
+`vosk`, `pydantic`, `cffi`, so user-site is this device's normal mechanism).
+Revert: `/usr/bin/python3 -m pip uninstall --break-system-packages -y onnxruntime protobuf flatbuffers`.
+Verified in the service interpreter: model loads, `[1, 3, 640, 640]`.
+
+### Model verified
+
+`/home/krptech/piebot/models/yolo11n.onnx`, 10,720,346 bytes,
+sha256 `5ad2aa77f7f678c06880f024444cb02f5eb53f991b4a64c819805c6c701fc9b8`,
+inputs `images [1,3,640,640]`, output `[1,84,8400]`.
+
+### Config change, exactly two lines
+
+Backup: `configs/robot.default.yaml.bak-20261016-122758-before-onnx`
+(sha256 of both backup and pre-edit file
+`89c62bcfb5d7d7d8bf288d2be9e4297c44f0af2d93e901503b1d5077bbc1c6ed`).
+
+```
+- detection_model: simulated          + detection_model: onnx
+- onnx_model_path: ""                 + onnx_model_path: /home/krptech/piebot/models/yolo11n.onnx
+```
+
+Absolute path, not `~`: `OnnxDetector` does call `Path(...).expanduser()`
+(`onnxdetect.py:232`), but an absolute path removes any dependency on the
+service's home or cwd. `diff` against the backup confirms nothing else moved.
+Validated through pydantic before restarting anything:
+`detection_model=onnx`, path parsed, `fast_tiers=True`, `deadline=2.5`.
+
+### Real frames, service interpreter, shipping config
+
+`ROBOT_MODE=hardware-test /usr/bin/python3 scripts/vision_tier_questions.py
+--repeat 2` -> `source=real stale=False roles=['ground','human']`, colour 34 ms,
+fingers 224 ms, objects 885 ms median, and "Describe what you see" again fell
+through to the VLM instead of inventing an answer. 42 stream captures,
+72.0 -> 75.4 C, MemAvailable 3272 -> 3062 MB. The person tier's 4232 ms first
+call is the one-time detector build; warm it matches objects.
+
+### NOT verified - and why step 5 of the bench plan could not be completed
+
+The service **still cannot start**, and not because of this change. Every start
+attempt dies in `app/hardware/factory.py:96` ->
+`check_device(hw.controller.uart_port, "ESP32 serial link")` with
+`HardwareUnavailableError: ESP32 serial link: device '/dev/esp32' not present`.
+That same traceback was present before the edit (12:12, restart counter 1280/1533)
+and after it (12:29, counter 1561); `is-active` reports `activating` because
+systemd is cycling it. Neither `/dev/esp32` nor `/dev/ttyACM0` exists - no ESP32
+is connected at all - so `build_hardware` aborts **before the camera, voice or
+agent are ever constructed**, and no config change to `vision:` can make the
+service reach ONNX.
+
+Consequence, stated plainly: ONNX detection is verified on real camera frames
+through the shipping code path in the service's own interpreter, but it is **not
+yet proven inside the systemd unit**, because that unit cannot come up while the
+motor link is missing. The rollback trigger in the bench plan (restore the
+backup if startup fails) was deliberately not applied, since the failure is
+pre-existing and unrelated; the one-command restore is recorded above if the
+operator wants it anyway.
+
+Finger counting and object recognition accuracy remain **UNVERIFIED**: every
+answer above is an honest negative from an empty bench, and ground truth for a
+hand, an object, a person or dim light can only come from the operator.
+
+## Session 2026-10-16 13:25-14:15 - vision-only mode runs as a real service, and the bench finds two routing lies
+
+The full-robot unit still cannot start on this bench: `/dev/esp32` does not exist,
+so `build_hardware` aborts in `check_device` before cameras, voice or the agent
+are built. Its restart counter reached 2018 while the board sat with two working
+cameras, a microphone and a speaker and no way to use any of them. Rather than
+weaken that unit - its ESP32 requirement is the safety design - a second unit was
+added and the strict one was left exactly as it was.
+
+### What ships
+
+Config gained mode `vision-only` (`RobotMode.VISION_ONLY`), which builds the real
+camera, the real microphone and speaker, the agent and the ONNX tiers, and refuses
+to build a drive system at all: `link=None`, `motion_available=False`, with
+`app/hardware/disabled.py` and `app/controllers/disabled.py` handing back
+refuse-or-unknown objects instead of a simulation that looks connected.
+`REAL_PERCEPTION_MODES = ("hardware-test", "vision-only")`; `is_hardware` was
+deliberately not touched, so `hardware-test` keeps every check it had.
+
+`deploy/systemd/shresth-vision.service` (mirrored in `systemd/`, byte-identical,
+enforced by `tests/test_deploy_units.py`):
+
+- `Conflicts=shresth-robot.service` plus `ConditionPathExists=!/dev/esp32` - when
+  the controller is wired, the strict unit owns the bench and this one will not
+  start.
+- `ROBOT_MODE=vision-only`, `PIEBOT_LLM_ENABLED=true` (the shipped
+  `llm.enabled: false` safe default is overridden for this unit only), and
+  `/usr/bin/python3` rather than the venv, because the venv has no `sounddevice`
+  and no `onnxruntime` while the service interpreter user-site has both.
+
+### Bug 1 the live service found: the ONNX tiers were unreachable
+
+`build_agent_for_runtime` wired the vision analyzer only when `llm.vision_enabled`
+was true. On this board the operator keeps that flag false on purpose (about
+1.3 GB and 320-406 s per look, measured earlier the same day), so the analyzer -
+and with it every fast tier - was never constructed. The first probe run showed
+`detector_facts: configured=false` and the text model describing scenes it had
+never been shown.
+
+Fix: the tiers are no longer a VLM feature. `bridge.py` builds the analyzer when
+either `llm.vision_enabled` or `vision.fast_tiers_enabled` is on and passes
+`vlm_enabled=bool(config.vision_enabled)`; `RuntimeVisionAnalyzer.describe()`
+raises `LookupError("the vision model is switched off ...")` when that flag is
+false, so a tier-only analyzer physically cannot call a vision model, and
+`agent._answer_by_looking` returns the honest `_no_view` refusal instead of letting
+the text model invent one. Covered by
+`tests/test_ai_bridge.py::TestFastTiersWithoutVlm` (asserts `json_calls == 0` and
+`text_calls == 0`) and `tests/test_ai_agent.py::TestFastVisionTiers`.
+
+### Bug 2 the live service found: "what is in front of you" went to the sonar
+
+`SpokenAnswerer` matched the sonar pattern list before the camera branch, so a
+descriptive question was answered "I have not taken a distance reading yet." while
+the loaded ONNX detector sat unused. `_DESCRIBE_FRONT_RE` now hands what/which/who
+plus front/behind questions to the vision path when a look is actually possible
+(`_can_look`: an agent worker exists AND the VLM is available OR the detector is
+loaded), and keeps pure distance questions with the sonar.
+`tests/test_voice_answers.py` pins both directions.
+
+### Cold detector cost moved off the spoken question
+
+First ONNX inference after a session load costs 3.6-4.4 s on this board (3627 ms
+measured in-process), so `StatusFeed._probe_detector` now warms the detector once
+on the slow status prober instead of the first asker paying for it. Warm once,
+never re-warm, and a detector that already reported an error stays reported
+disabled rather than being given a second try.
+
+### Voice: the name is unheard (VERIFIED, and it is a model limit)
+
+With `wake_word: "shresth"` and `wake_aliases: []` the microphone works, speech is
+transcribed, and every utterance is dropped by the gate. The exact transcripts this
+board produced for the name:
+
+```
+voice heard: shred what object solid from top you
+voice heard: shred what object to in front top you
+voice heard: rest what object is it from taught you
+```
+
+`vosk-model-small-en-us-0.15` never emits the literal token `shresth`. The
+mechanism the config already documents (fill the aliases from the `voice heard:`
+journal lines, never from a guess) was therefore filled with the observed string:
+
+- `configs/robot.default.yaml` line 269: `wake_aliases: ["shred"]`
+- backup before that edit:
+  `configs/robot.default.yaml.bak-20261016-140624-before-wake-alias`
+- the earlier bench override (`wake_word: ""`) was reverted first, by copying
+  `configs/robot.default.yaml.bak-20261016-135526-before-wake-test` (sha256
+  `cc097f5df8d8464be7c877a200cc4923214e03b59ed3ce65a439d4bc48dffb4d`) over the live
+  file and confirming the restored file hashes identically. `diff` against that
+  backup had been exactly one line, the `wake_word` line.
+- rollback of the alias alone:
+  `cp configs/robot.default.yaml.bak-20261016-140624-before-wake-alias configs/robot.default.yaml`
+
+After the alias, one spoken turn wakes the robot again (14:09:04 IST):
+
+```
+voice heard: shred walked object it in front of you
+voice turn 2: capture=6.279 stt=3.443 reply=0.045 tts=0.033 first_audio=0.078 play=4.640 total=4.718
+```
+
+End-to-end proof through the actual systemd unit (13:57-13:58 IST, taken while the
+temporary `wake_word: ""` bench override was still in place - the only way to get a
+spoken question past a gate this recogniser cannot satisfy):
+
+```
+voice heard: shred what object to in front top you
+route=fast-vision tier=objects confident=True ms=735
+agent answered fast-vision:objects in 0.7s (degraded=False)
+voice turn 1: capture=6.776 stt=5.078 reply=0.756 tts=0.032 first_audio=0.788 play=3.277 total=4.065
+voice heard: how many fingers am i holding up
+route=fast-vision tier=fingers confident=True ms=248
+agent answered fast-vision:fingers in 0.2s (degraded=False)
+voice turn 2: capture=11.034 stt=3.252 reply=0.279 tts=0.024 first_audio=0.303 play=1.775 total=2.079
+voice heard: a lot you
+route=text model=qwen2.5:0.5b-instruct degraded=False latency_s=0.89
+```
+
+Audio was generated on the board with `espeak-ng` and played out of the HDMI
+speaker into the real USB microphone; the service captured and transcribed it
+itself. Those `confident=True` answers are timings, not accuracy: no ground truth
+for a hand, an object or a person was established, so finger counting and object
+recognition stay UNVERIFIED.
+
+The speaker-to-microphone loop is lossy enough that the same wav transcribed
+differently on every play, and when the recogniser mangles the anchor words the
+question leaves the vision path entirely: at 13:57 the phrase hit `tier=objects` in
+735 ms, and at 13:59:47 a re-play transcribed as "what object solid from told you"
+fell to the text model and was answered "I'm a robot, not a physical object." That
+is an ASR limit of the small Vosk model, recorded here as the reason the 30-case
+voice matrix has to be run with a human at the bench.
+
+### Probe vs service, kept separate as demanded
+
+A foreground probe run as `krptech` proved the startup wiring: real backends,
+`motion_available=False`, `set_velocity` refused, `detector_facts()`,
+`warm_up_detector()` timing and the seven status rows. Everything in the journal
+blocks above came out of `shresth-vision.service` itself, not the probe. The probe
+is what found bug 1. The probe file was scratch and is deleted from the device and
+from the repo; the temporary `/tmp` wavs and tarballs are deleted too. No backup on
+the device was removed.
+
+### Device left in this state (all read back from the running board)
+
+`shresth-vision.service`: `ActiveState=active SubState=running NRestarts=0`,
+`UnitFileState=disabled` (not enabled at boot - operator decision).
+`shresth-robot.service`: `inactive`, still `enabled`, no motor behaviour changed.
+MemAvailable 2.7 GiB, temp 71.5 C. Status socket at
+`/run/user/1000/shresth-status.sock`, read with `StatusClient` after the final
+restart at 14:07 IST:
+
+```
+mode vision-only | motion_available False | overall disabled | simulated False | gate disarmed
+ESP32     disabled  not connected (vision-only mode): no controller link
+Sensors   disabled  ultrasonic not connected (vision-only mode): no distance readings exist
+Cameras   ok        real live frame from ground:ov5647, human:USB2.0 PC CAMERA
+Vision    ok        real ONNX detector loaded
+Audio     ok        mic USB PnP Sound Device +1 / out vc4-hdmi-0 +2, capture verified
+AI System ok        Ollama 0.35.0 / model qwen2.5:0.5b-instruct
+Safety    disabled  motion disabled (vision-only): no drive system exists, so the
+                    watchdog has nothing to watch (state=ready)
+```
+
+`configs/` on the device still carries `detection_model: onnx` with the absolute
+`onnx_model_path: /home/krptech/piebot/models/yolo11n.onnx`, unchanged from the
+12:27 IST edit.
+
+### Bug 3 the panel render found: the E-STOP button painted over the Safety verdict
+
+The kiosk is a separate process, so the screen was verified by driving the real
+`PygameKiosk` renderer on the device under SDL's dummy driver, fed by the live
+status socket, and saving the surface (`/tmp/kiosk_vision_only.png`). The frame
+came back correct - `VISION ONLY` in amber, the banner, and the seven rows with
+`ESP32/Sensors/Safety` disabled and `Cameras/Vision/Audio/AI System` ok - except
+that the last row's reason ran underneath the E-STOP circle, which is drawn after
+the rows. On a vision-only robot the Safety row is the one verdict that must be
+readable, so `_draw_rows` now sizes each detail line with `row_text_px()`, which
+clips at the button's left edge for any row sharing its band, and the rows stop at
+the panel margin instead of 34 px past it.
+
+Proven by `tests/test_ui_status.py::TestKioskLayout` (pure geometry, runs on any
+host) plus `TestKioskRendering::test_the_real_font_still_fits_beside_the_button`
+(real font metrics, needs pygame, so it runs on the Pi), and re-rendered on the
+device: the Safety line now ends clear of the button.
+
+### Device-side suites, actually run
+
+The device tree had drifted behind the working copy in exactly the files edited
+after the 13:25 IST deploy (`app/ui/kiosk.py`, `tests/test_ui_status.py`,
+`tests/test_voice_answers.py`, `tests/test_ai_agent.py`, `tests/test_ai_bridge.py`,
+`tests/test_ui_preflight.py`, `tests/test_deploy_units.py`,
+`tests/test_voice_hardware.py`, `tests/test_ai_ollama_client.py`,
+`tests/test_ai_worker.py`, `tests/test_multicam.py`, `tests/test_modes_config_eventbus.py`,
+`tests/test_vision_only_mode.py`, `deploy/systemd/shresth-vision.service`,
+`APPLY_PI.md`) and was missing `systemd/shresth-vision.service` entirely. Every
+file was hash-compared before and after uploading (LF-normalised comparison,
+because the Windows working copy is mixed CRLF), and the only intentional
+remaining difference is `configs/robot.default.yaml`, where the device carries the
+live ONNX path and the wake alias.
+
+- Pi, `venv/bin/python -m pytest -q` (this interpreter has pytest and pygame, the
+  service interpreter has neither): **1103 passed, 6 skipped in 88.72 s**. The six
+  skips are the tests that assert the off-Pi refusal, which must not fire on a Pi.
+- Dev host, `python -m pytest -q`: **1099 passed, 10 skipped**; the four extra
+  skips are AF_UNIX and pygame, unavailable on Windows.
+- `ruff check app tests scripts`: all checks passed.
+- Startup/shutdown through the unit: `systemctl stop` produced
+  `signal 15 received; graceful shutdown` -> `AI agent stopped` ->
+  `state ready -> shutdown` -> `robot stopping; motors halted via safety stop` ->
+  `shutdown complete (clean=True)`, and `start` brought the same seven honest rows
+  back with `NRestarts=0`.
+
+### Still NOT verified
+
+- Accuracy of any tier against placed ground truth (the 30-case matrix).
+- The physical 7-inch panel: the frame is proven as rendered pixels from the live
+  feed, but no human eye has confirmed the panel itself shows it.
+- Open-ended VQA through a VLM: unreachable in this config by design.
+
+## Session 2026-10-16 15:15-15:45 IST - motion is refused before it can be planned, and vision-only is enabled at boot
+
+No new hardware was touched: no ESP32, no wheels turned, no GPIO changed. This
+session changed application logic and one systemd enablement, and measured both
+on the running board.
+
+### What ships, and why the previous version was not good enough
+
+Vision-only already could not move: `DisabledMotorController` refused every
+velocity, and the gate sat DISARMED. But `_vision_only_controllers()` still wired
+`SimNavigationController` and `SimMissionController`, so a movement request was
+*planned* - a `MissionPlan` produced, a mission record written, a waypoint route
+loaded, a velocity intent handed to the gate - and the only thing between that and
+the wire was one refusal at the end of a chain of objects that all behaved like a
+drive system. Whether the robot moved therefore rested on a regex and on the gate
+saying no.
+
+Now the mode has no planner to reach:
+
+- `app/controllers/disabled.py`: `DisabledMissionController.plan()` raises
+  `MotionDisabledPlanError` (a `UnsupportedMissionError`, so every existing
+  `except ValueError` call site turns it into a refusal), `record()` refuses,
+  `records()` is genuinely empty. `DisabledNavigationController.route()` raises
+  `MotionDisabledError`, `drive()` delegates to the refusing motor controller,
+  `tick()` returns `NavState.STOPPED` with zero velocity and `simulated=False`,
+  `path_clear()` is False because no clearance was ever measured.
+- `app/controllers/registry.py`: `_vision_only_controllers()` builds that pair
+  instead of the `Sim*` pair. `state_dir` is no longer used - no mission state
+  file is written in this mode.
+- `app/main.py` `RobotRuntime.submit()`: refuses `MOVE`, and refuses a `MISSION`
+  once the intent parser has resolved a mission name, before `plan()` is called.
+  `CommandResult.motion_refused` (new field, `app/core/commands.py`) marks that
+  refusal, and the voice path speaks `MOTION_DISABLED_SPEECH` instead of handing
+  the turn to the language model - an assistant replying "sure, heading to the
+  dock" is the lie this closes. An utterance that is *not* a mission still falls
+  through unchanged, which is what keeps chat and questions alive.
+- `app/ai/answer.py`: `_MOTION_RE` gained `turn`, `steer` and destination-anchored
+  `navigate|approach|proceed|head` forms. The anchored half is deliberate: "how do
+  I navigate a maze" is a question, "navigate to the door" is a motion request.
+
+`hardware-test` is untouched. No motor interlock, gate, e-stop path or watchdog
+was weakened, and nothing in the mode simulates a connected controller.
+
+### Measured on the board through the production composition root
+
+`/home/krptech/tmp/probe_motion_guard.py` (scratch, outside the repo) runs
+`build_controllers()` for `mode=vision-only` with `camera=None` so it opens no
+capture device and cannot contend with the live service. Output, with the service
+running:
+
+```
+motion_available=false  navigation_class=DisabledNavigationController
+mission_class=DisabledMissionController  velocity_approved=false
+route_accepted=false    plan_produced=null
+plan_refusal="ESP32 not connected: vision-only mode has no motor link, ..."
+mission_records=[]      tick_state=stopped  tick_target=[0.0, 0.0]
+backends={'motor': 'absent', 'ultrasonic': 'absent', 'battery': 'absent',
+          'esp32': 'absent', 'navigation': 'absent', 'mission': 'absent',
+          'sim-audio': 'sim', 'sim-display': 'sim', 'sim-ai': 'sim',
+          'camera': 'real'}
+```
+
+`sim-audio` / `sim-display` / `sim-ai` are the registry's own labels and were
+already like that: real microphone/speaker live in the voice service, and the real
+camera in `camera=real`. What changed this session is that `navigation` and
+`mission` moved from `sim` to `absent`, which is what the screen and this record
+now claim.
+
+### Suites, actually run
+
+- Pi, `venv/bin/python -m pytest -q`: **1156 passed, 6 skipped in 95.78 s**.
+- Pi, focused (`test_vision_only_mode test_runtime test_voice_answers
+  test_voice_hardware test_ai_bridge test_commands`): **294 passed, 2 skipped in
+  35.22 s**.
+- Dev host, `python -m pytest -q`: **1152 passed, 10 skipped in 45.80 s**. The
+  four extra skips are `AF_UNIX` and pygame, unavailable on Windows.
+- `ruff check app tests scripts`: **All checks passed!** with `ruff 0.17.0`, from
+  the repository's own environment on the dev host. The Pi has no ruff installed
+  (`venv/bin/ruff`, `~/.local/bin/ruff`: absent), so that is where the lint ran.
+- Deployed files were staged to `/home/krptech/piebot/.staging`, CR-stripped, and
+  diffed against the live tree before copying over; every deployed file was
+  backed up as `<name>.bak-20261016-151808-motion-guard`. The `.staging` dir was
+  removed afterwards. Note some deployed files carry CRLF line endings, so diffs
+  need `--strip-trailing-cr` to mean anything.
+
+### Service selection at boot - what is real and what is not
+
+`shresth-vision.service` is now **enabled** (`multi-user.target.wants` holds the
+symlink), and `systemd-analyze verify` on the installed unit is silent. Its
+condition was evaluated on the board: `systemd-analyze condition
+'ConditionPathExists=!/dev/esp32'` -> `succeeded`, with `/dev/esp32` absent and
+the udev rule (`/etc/udev/rules.d/99-shresth-esp32.rules`, Espressif
+`303a:1001`) as the only thing that can create it. Nothing simulates the
+controller's presence.
+
+Measured behaviour of the `Conflicts=` pair (`Restart=on-failure`, `RestartSec=5`
+on both units):
+
+- `systemctl start shresth-robot` with vision active -> vision logged
+  `Deactivated successfully` / `Stopped`, and the robot entered
+  `auto-restart` (`NRestarts=6` in 25 s) because it cannot open `/dev/esp32`.
+- `systemctl start shresth-vision` with the robot looping -> the robot is stopped
+  and its counter resets; vision came up `active`, `NRestarts=0`, `state ready`,
+  both cameras registered, `qwen2.5:0.5b-instruct` warm, MemAvailable 2642 MB,
+  74.0 C.
+
+**Limitation, reported rather than fixed:** there is no tested automatic switching
+mechanism in this repo. systemd evaluates `ConditionPathExists=` only when a unit
+is (re)started, so plugging the ESP32 in does nothing until a restart, and with
+*both* units enabled the boot winner between a `Conflicts=` pair is not something
+this bench can determine - the unit files' own comment claims "the condition picks
+the right one at boot", and this session found that claim holds only for the
+vision unit: nothing gates `shresth-robot` on the controller being present, it
+just fails and loops. Handing the bench to the full-robot unit today is an
+operator action: `sudo systemctl restart shresth-vision` (then refused by its own
+condition) and `sudo systemctl start shresth-robot`. A reboot to observe the real
+boot ordering was not run - it is the outstanding check for this item, and it
+needs someone at the panel.
+
+Rollback of the enablement alone: `sudo systemctl disable shresth-vision`.
+Rollback of the code on the device: copy the `.bak-20261016-151808-motion-guard`
+files back over their originals and `sudo systemctl restart shresth-vision`.
+
+
+
+

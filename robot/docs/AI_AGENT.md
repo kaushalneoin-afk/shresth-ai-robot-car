@@ -135,9 +135,18 @@ PIEBOT_LLM_TIMEOUT_S=20
 
 ### Model choice for the Pi 4
 
-`qwen2.5vl:3b` — a single vision+text model. The Pi 4 has 3.8 GB RAM (~2.8 GB
-free), so a separate text model plus a vision model would thrash and swap. One
-resident VLM serves both `/api/generate` and image input.
+`qwen2.5:0.5b-instruct` for text. Vision is **off by default**
+(`llm.vision_enabled: false`) and that is a RAM decision, not an oversight: a
+resident vision model costs ~1.3 GB on a 3.8 GB board and one look measured
+320-406 s (Moondream, 2026-10-16), while the deterministic ONNX fast tiers answer
+the same bench in 33-920 ms and need no RAM beyond themselves.
+
+The tiers and the VLM are therefore configured independently:
+`vision.fast_tiers_enabled` wires the ONNX answerer, `llm.vision_enabled` alone
+decides whether a language model may be asked to describe a frame. With the VLM
+off, an open-ended visual question is answered by a refusal that names the reason
+(`llm.vision_enabled is false`), never by the text model inventing a description
+of a frame it never received.
 
 ## Conversation logging
 
@@ -159,22 +168,29 @@ added config field cannot silently leak a credential.
 
 ## Measured on the Pi 4
 
-Numbers from the real device, not estimates:
+Numbers from the real device, not estimates. The 2026-10-16 set below came out of
+the running `shresth-vision.service` (vision-only mode), i.e. spoken audio into
+the real microphone, answered and spoken back:
 
 | Operation | Latency |
 |---|---|
-| First `/api/generate` (loads 3.2 GB into 3.7 GB RAM) | ~98 s |
-| Raw completion once warm | ~0.02 s/token |
-| Full agent turn, battery query | 24-74 s |
-| Full agent turn, sensor query with tool call | ~26 s |
+| ONNX session load | 0.21 s |
+| First ONNX inference after load (cold) | 3.6-4.4 s |
+| Fast tier - colour | 33-44 ms |
+| Fast tier - fingers | 204-248 ms |
+| Fast tier - objects | 735-920 ms |
+| Fast tier - person | 831 ms |
+| Text model turn, `qwen2.5:0.5b-instruct` | 0.89-2.03 s |
+| One Moondream look (VLM, off in shipping config) | 320-406 s |
 
-RAM with the model resident: **3.5 GB used of 3.7 GB, ~210 MB available.** That is
-the binding constraint, not CPU. Consequences:
+The cold 3.6-4.4 s first inference is why the detector is warmed by the slow
+status prober instead of by the first spoken question: measured on the same
+service run, the very first spoken ask paid 735 ms and 248 ms, not the warm-up.
 
-- Only one model may be resident. This is why the config uses a single VLM for
-  text and vision instead of two models.
-- Loading the model competes with the robot runtime for memory. Do not enable the
-  agent in the same process as an active camera pipeline without re-measuring.
+Consequences of the memory ceiling, unchanged:
+
+- Only one large model may be resident. That is why the shipping config keeps the
+  VLM off and lets the 10.7 MB ONNX model carry visual answers.
 - `--offline` mode costs nothing and should stay the default for bench work.
 
 ## Verifying on the Pi

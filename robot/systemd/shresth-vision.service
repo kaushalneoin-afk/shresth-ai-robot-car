@@ -1,0 +1,40 @@
+[Unit]
+Description=SHRESTH AI Vision-Only Service (AI + voice + cameras, no drive system)
+Documentation=file:///home/krptech/piebot/docs/HARDWARE_BASELINE.md
+After=network-online.target sound.target
+Wants=network-online.target
+# The two units own the same bench. Starting this one stops the full-robot
+# service (and its restart loop) so nothing competes for /dev/video0, the
+# microphone or the Ollama process.
+Conflicts=shresth-robot.service
+# Only start when the controller link is genuinely absent. With /dev/esp32
+# present the full-robot unit is the correct one: it has the safety gate, the
+# heartbeat and the watchdog, and this unit must not shadow it. Both units can
+# stay enabled - the condition picks the right one at boot.
+ConditionPathExists=!/dev/esp32
+
+[Service]
+Type=simple
+User=krptech
+WorkingDirectory=/home/krptech/piebot
+Environment=PYTHONPATH=/home/krptech/piebot
+# The service interpreter is the system python (user-site onnxruntime lives
+# there); the venv does not have onnxruntime or sounddevice installed.
+Environment=ROBOT_MODE=vision-only
+# The shipped YAML default is `llm.enabled: false`, because the robot must stay
+# usable with no model at all. This bench runs the assistant, and the documented
+# env override (docs/AI_AGENT.md) turns it on for THIS unit only - the shared
+# config keeps its safe default, so the full-robot unit is unaffected.
+Environment=PIEBOT_LLM_ENABLED=true
+# Same reason as the full-robot unit: the kiosk reads status from this socket
+# directory, and without it the runtime falls back to /tmp and the screen goes
+# blind.
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+ExecStart=/usr/bin/python3 -m app.main
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -29,6 +29,11 @@ class Controller(ABC):
 
     name: str = "controller"
     simulated: bool = True
+    # False only when the device behind this controller was never contacted.
+    # `simulated` cannot carry that meaning: a controller is either a mock or an
+    # absent device, and showing an absent ESP32 as "simulated" would hide the
+    # fact the operator actually needs (vision-only mode, 2026-10-16).
+    available: bool = True
 
     @abstractmethod
     def start(self) -> None:

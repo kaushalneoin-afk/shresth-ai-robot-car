@@ -15,7 +15,12 @@ from typing import Any
 
 import pytest
 
-from app.ui.kiosk import KioskView
+from app.ui.kiosk import (
+    KioskView,
+    estop_box,
+    row_geometry,
+    row_text_px,
+)
 from app.ui.preflight import COMPONENTS, PreflightFacts, evaluate
 from app.ui.status import (
     PROTOCOL_VERSION,
@@ -255,11 +260,32 @@ class TestKioskView:
         assert {row.status for row in view.rows} == {"unknown"}
         assert "waiting" in view.rows[0].detail
 
-    def test_view_renders_all_six_rows_with_evidence(self) -> None:
+    def test_view_renders_all_seven_rows_with_evidence(self) -> None:
         view = KioskView.from_snapshot(_board().snapshot())
         assert [row.name for row in view.rows] == list(COMPONENTS)
         assert view.headline == "READY"
         assert view.banner_color == "good"
+
+    def test_vision_only_never_presents_itself_as_fully_ready(self) -> None:
+        # The rows can all be green in this mode while the drive system does not
+        # exist, which is exactly the moment a bare "READY" becomes a lie.
+        board = _board(mode="vision-only")
+        board.motion_available = False
+        board.watchdog_armed = False
+        board.gate_state = "disarmed"
+        board.facts.esp32_ping_ok = False
+        board.facts.esp32_heartbeat_ok = False
+        board.facts.esp32_flag_names = []
+        board.sonar_channels = {}
+        board.reevaluate()
+        view = KioskView.from_snapshot(board.snapshot())
+
+        assert view.headline == "VISION ONLY"
+        assert "motors" in view.banner and "ESP32" in view.banner
+        assert view.banner_color == "warn"
+        rows = {row.name: row for row in view.rows}
+        assert rows["ESP32"].status == "disabled"
+        assert rows["Cameras"].status == "ok"
 
     def test_stale_feed_is_called_out_instead_of_showing_old_truth(self) -> None:
         snapshot = _board().snapshot()
@@ -382,6 +408,69 @@ class TestKioskRendering:
         finally:
             kiosk.pg.display.quit()
 
+    def test_the_real_font_still_fits_beside_the_button(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Geometry is only honest if the measured text respects it too."""
+        view = KioskView.from_snapshot(_board(mode="vision-only").snapshot())
+        view.rows[-1].detail = ("motion disabled (vision-only): no drive system "
+                                "exists, so the watchdog has nothing to watch")
+        kiosk = self._kiosk(view, monkeypatch)
+        try:
+            font = kiosk.font(15)
+            _y, text_left, band_top = row_geometry(kiosk.width, kiosk.height,
+                                                   len(view.rows))[-1]
+            px = row_text_px(width=kiosk.width, height=kiosk.height,
+                             text_left=text_left, band_top=band_top,
+                             band_bottom=band_top + font.get_height())
+            text = kiosk._fit("DISABLED  " + view.rows[-1].detail, font, px)
+            e_left, _t, _r, _b = estop_box(kiosk.width, kiosk.height)
+            assert text.endswith("..."), "the string was made to overflow on purpose"
+            assert text_left + font.size(text)[0] <= e_left
+        finally:
+            kiosk.pg.display.quit()
+
+
+class TestKioskLayout:
+    """Geometry only, so it runs on a dev host with no pygame.
+
+    The E-STOP button is painted after the rows. Before this clamp existed the
+    Safety verdict on a 1024x600 panel ran underneath it, which is the one row a
+    vision-only robot most needs to make readable.
+    """
+
+    DETAIL_PX = 18      # height of the 15pt detail font actually used on the panel
+
+    def test_every_row_that_shares_a_band_with_the_button_stops_short_of_it(self) -> None:
+        width, height = 1024, 600
+        e_left, e_top, _e_right, e_bottom = estop_box(width, height)
+        rows = row_geometry(width, height, len(COMPONENTS))
+        assert len(rows) == len(COMPONENTS)
+        checked = 0
+        for _name_y, text_left, band_top in rows:
+            band_bottom = band_top + self.DETAIL_PX
+            px = row_text_px(width=width, height=height, text_left=text_left,
+                             band_top=band_top, band_bottom=band_bottom)
+            assert text_left + px <= width - 58
+            if band_bottom > e_top and band_top < e_bottom:
+                assert text_left + px <= e_left - 8
+                checked += 1
+        # Without this the test would pass vacuously on a layout that moved.
+        assert checked >= 2
+
+    def test_the_bottom_row_is_the_one_the_button_used_to_cover(self) -> None:
+        width, height = 1024, 600
+        _e_left, e_top, _e_right, _e_bottom = estop_box(width, height)
+        _name_y, text_left, band_top = row_geometry(width, height, len(COMPONENTS))[-1]
+        assert band_top + self.DETAIL_PX > e_top
+        assert row_text_px(width=width, height=height, text_left=text_left,
+                           band_top=band_top,
+                           band_bottom=band_top + self.DETAIL_PX) < width - text_left - 58
+
+    def test_a_panel_with_no_room_left_still_reports_zero_not_negative(self) -> None:
+        assert row_text_px(width=200, height=600, text_left=999,
+                           band_top=520, band_bottom=538) == 0
+
 
 def test_evaluate_is_a_pure_function_of_facts() -> None:
     facts = PreflightFacts(mode="hardware-test", simulated_backends=False,
@@ -458,3 +547,125 @@ class TestMicrophoneProbe:
         monkeypatch.setattr(feed_mod.subprocess, "run", run)
         assert feed_mod.microphone_capture_ok(["plughw:3,0"], duration_s=2.0) is True
         assert seen[0][seen[0].index("-d") + 1].isdigit()
+
+
+class _ProbeCamera:
+    def __init__(self, frame: Any = None, raises: Exception | None = None) -> None:
+        self._frame = frame
+        self._raises = raises
+
+    def grab(self) -> Any:
+        if self._raises is not None:
+            raise self._raises
+        return self._frame
+
+
+def _feed_with(frame: Any):
+    from app.ui.feed import StatusFeed
+
+    runtime = type("R", (), {"registry": type("G", (), {"camera": _ProbeCamera(frame),
+                                                        "vision": None})()})()
+    return StatusFeed._probe_camera(type("F", (), {"runtime": runtime})())
+
+
+def test_the_screen_never_calls_a_stale_frame_live() -> None:
+    # The backend refreshes before handing a frame over, so `stale` here means
+    # the sensor stopped producing. Showing that as a live picture would lie.
+    verdict = _feed_with({"ok": True, "source": "real", "stale": True,
+                          "newest_frame_ms": 6000, "stale_ms": 1500,
+                          "data": {"human": object()}})
+
+    assert verdict["camera_frame_ok"] is False
+    assert "6000 ms old" in verdict["camera_error"]
+
+
+def test_a_fresh_real_frame_is_reported_live() -> None:
+    verdict = _feed_with({"ok": True, "source": "real", "stale": False,
+                          "newest_frame_ms": 120, "stale_ms": 1500,
+                          "data": {"human": object()}})
+
+    assert verdict["camera_frame_ok"] is True
+    assert verdict["camera_frame_source"] == "real"
+
+
+class _FakeAgent:
+    """Stands in for `AIAgent`, counting how often the screen asks it to warm up."""
+
+    def __init__(self, status: dict[str, Any], *, raises: Exception | None = None) -> None:
+        self._status = dict(status)
+        self._raises = raises
+        self.facts_calls = 0
+        self.warm_calls = 0
+
+    def detector_facts(self) -> dict[str, Any]:
+        self.facts_calls += 1
+        if self._raises is not None:
+            raise self._raises
+        return dict(self._status)
+
+    def warm_up_detector(self) -> dict[str, Any]:
+        self.warm_calls += 1
+        # A detector that already reported why it cannot run stays unable to run;
+        # warming is a no-op there, not a second chance.
+        if self._status.get("error"):
+            return dict(self._status)
+        warmed = {**self._status, "loaded": True, "warmed": True, "error": ""}
+        self._status = warmed
+        return dict(warmed)
+
+
+def _detector_verdict(agent: Any) -> dict[str, Any]:
+    from app.ui.feed import StatusFeed
+
+    runtime = type("R", (), {"agent": agent})()
+    return StatusFeed._probe_detector(type("F", (), {"runtime": runtime})())
+
+
+def test_the_screen_warms_the_detector_off_the_question_path() -> None:
+    # Measured on the Pi 2026-10-16: the first ONNX inference costs 4.1-4.4 s.
+    # Paid on this thread it is invisible; paid inside a question it is the robot
+    # going silent for four seconds after promising to look.
+    agent = _FakeAgent({"enabled": True, "configured": True, "loaded": False,
+                        "warmed": False, "error": ""})
+
+    verdict = _detector_verdict(agent)
+
+    assert agent.warm_calls == 1
+    assert verdict["detector_loaded"] is True
+    assert verdict["detector_enabled"] is True
+
+
+def test_a_warmed_detector_is_never_warmed_again() -> None:
+    agent = _FakeAgent({"enabled": True, "configured": True, "loaded": True,
+                        "warmed": True, "error": ""})
+
+    _detector_verdict(agent)
+
+    assert agent.warm_calls == 0
+    assert agent.facts_calls == 1
+
+
+def test_no_agent_is_reported_as_no_fast_tiers_not_a_fault() -> None:
+    verdict = _detector_verdict(None)
+
+    assert verdict["detector_enabled"] is False
+    assert verdict["detector_error"] == ""
+
+
+def test_a_detector_that_cannot_run_reaches_the_screen_with_its_reason() -> None:
+    agent = _FakeAgent({"enabled": True, "configured": True, "loaded": False,
+                        "warmed": False, "error": "onnxruntime not importable"})
+
+    verdict = _detector_verdict(agent)
+
+    assert verdict["detector_loaded"] is False
+    assert "onnxruntime" in verdict["detector_error"]
+
+
+def test_a_failing_agent_probe_is_shown_as_a_fault_not_swallowed() -> None:
+    agent = _FakeAgent({}, raises=RuntimeError("boom"))
+
+    verdict = _detector_verdict(agent)
+
+    assert verdict["detector_loaded"] is False
+    assert "boom" in verdict["detector_error"]

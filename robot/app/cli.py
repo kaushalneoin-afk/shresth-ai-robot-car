@@ -17,7 +17,8 @@ from app.version import __version__
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="piebot", description="PieBot robot CLI")
     parser.add_argument(
-        "--mode", choices=["dev", "simulation", "hardware-test"], help="override mode"
+        "--mode", choices=["dev", "simulation", "hardware-test", "vision-only"],
+        help="override mode (vision-only: real camera and voice, no ESP32 or motion)"
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)

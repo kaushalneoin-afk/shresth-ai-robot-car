@@ -21,7 +21,7 @@ from pathlib import Path
 
 import pytest
 
-from app.ai.answer import Answer, SpokenAnswerer
+from app.ai.answer import MOTION_DISABLED_SPEECH, Answer, SpokenAnswerer
 from app.config.environment import EnvironmentConfig
 from app.config.models import RobotConfig
 from app.core.commands import CommandKind, RobotCommand
@@ -117,13 +117,16 @@ class TestGroundedAnswers:
         assert "simulated frames" in answer.text
 
     def test_a_live_vision_model_keeps_the_scene_question_for_the_agent(self) -> None:
-        facts = {**SNAPSHOT, "vision_available": True}
+        # `vision_available` is only ever true with a worker to take the turn
+        # (app.main._voice_facts computes both from the same object), so the
+        # hand-over is spelled out here rather than implied.
+        facts = {**SNAPSHOT, "vision_available": True, "agent_available": True}
         assert _answerer(facts).answer("what do you see") is None
 
     def test_counting_fingers_is_a_looking_question(self) -> None:
         # The operator's demo ask. It carries no camera word at all, so the
         # recogniser used to answer it with the canned "ask me about my health".
-        facts = {**SNAPSHOT, "vision_available": True}
+        facts = {**SNAPSHOT, "vision_available": True, "agent_available": True}
         assert _answerer(facts).answer("how many fingers am I holding up") is None
 
     def test_a_finger_question_without_a_model_says_it_cannot_describe(self) -> None:
@@ -253,6 +256,133 @@ class TestMotionRefusal:
         answer = _answerer({}).answer("who are you")
         assert answer is not None
         assert answer.text == "I am SHRESTH AI, a robot built by NKSTECH."
+
+
+class TestVisionOnlySpeech:
+    """What the robot says when the drive system does not exist at all.
+
+    `motion_ready: false` means "hardware is here and unverified". Vision-only
+    means "no controller was ever wired into this process", and an operator who
+    hears the first sentence while standing in front of the second will go
+    looking for a bench check that cannot possibly help.
+    """
+
+    VISION_ONLY = {
+        **SNAPSHOT,
+        "mode": "vision-only",
+        "motion_available": False,
+        "gate_state": "disarmed",
+        "battery_mv": None,
+        "front_clearance_cm": None,
+        "clearances_cm": {},
+        "sonar_probed": True,
+        "detector_loaded": True,
+    }
+
+    def _answer(self, utterance: str, **overrides) -> Answer:
+        facts = {**self.VISION_ONLY, **overrides}
+        answer = _answerer(facts).answer(utterance)
+        assert answer is not None, utterance
+        return answer
+
+    def test_movement_is_refused_as_an_absent_chassis(self) -> None:
+        answer = self._answer("move forward")
+        assert answer.topic == "motion_not_ready"
+        assert "vision-only mode" in answer.text
+        assert "bench check" not in answer.text
+
+    def test_status_does_not_invent_a_gate_or_a_battery(self) -> None:
+        answer = self._answer("what is your status")
+        assert "no safety gate and no drive system" in answer.text
+        assert "disarmed" not in answer.text
+        assert "volt" not in answer.text
+
+    def test_capabilities_names_the_missing_half(self) -> None:
+        answer = self._answer("what can you do")
+        assert "no drive system and cannot move" in answer.text
+        assert "armed and I can move" not in answer.text
+
+    def test_a_loaded_detector_is_announced_as_seeing(self) -> None:
+        answer = self._answer("what do you see")
+        assert "object detector is running" in answer.text
+        assert "switched off" not in answer.text
+
+    def test_no_detector_keeps_the_old_honest_sentence(self) -> None:
+        answer = self._answer("what do you see", detector_loaded=False)
+        assert "switched off" in answer.text
+
+    def test_a_descriptive_front_question_goes_to_the_camera_not_the_sonar(
+        self,
+    ) -> None:
+        """"What is in front of you?" is not a distance question.
+
+        Measured through the vision-only service on the Pi 2026-10-16: this
+        utterance matched the sonar pattern list first, so the robot said "I have
+        not taken a distance reading yet" - true, and useless - while the ONNX
+        detector that had just loaded on the same board sat unused. Returning None
+        is what hands the turn to the path that can actually look.
+        """
+        answer = _answerer({**self.VISION_ONLY, "agent_available": True}).answer(
+            "what is in front of you")
+        assert answer is None
+
+    def test_a_distance_question_stays_with_the_sonar(self) -> None:
+        answer = self._answer("how far is the obstacle in front of you",
+                              agent_available=True)
+        assert answer.topic == "sensors"
+
+    def test_no_agent_means_an_answer_not_silence(self) -> None:
+        # Handing a turn over is only honest when something will take it. With no
+        # agent running, nobody looks, so the deterministic sentence is spoken.
+        answer = self._answer("what is in front of you")
+        assert answer.topic == "sensors"
+
+    @pytest.mark.parametrize("utterance", [
+        "navigate to the dock", "approach the door", "head to the charger",
+        "proceed to waypoint two", "turn left", "turn around", "drive forward",
+        "roll ahead", "go to the kitchen", "follow me", "patrol the room",
+        "spin around", "back up", "move it", "come here", "steer left",
+        "shresth what object solid from top you navigate to w two",
+    ])
+    def test_every_way_an_operator_asks_for_movement_is_refused(
+        self, utterance: str
+    ) -> None:
+        # This regex is the fast path, not the protection: the disabled mission
+        # and navigation controllers refuse underneath it. What this pins is the
+        # *speech* - that a movement request is answered with the one honest
+        # sentence rather than a plan, a mission record, or a model improvising.
+        answer = self._answer(utterance)
+        assert answer.topic == "motion_not_ready"
+        assert answer.text == MOTION_DISABLED_SPEECH
+
+    @pytest.mark.parametrize("utterance", [
+        "who are you", "what can you do", "how's it going", "what time is it",
+        "thank you", "what is my battery level", "what is in front of you",
+        "what colour is the object in your hand", "describe the scene",
+        "how many fingers am I holding up", "can you hear me", "hello there",
+        "what is your status",
+    ])
+    def test_what_the_mode_can_do_is_never_refused_as_motion(
+        self, utterance: str
+    ) -> None:
+        # The other half of the requirement. A keyword matcher that swallowed
+        # chat, telemetry questions and look-with-the-camera requests would have
+        # "fixed" the motion hole by closing the mode's remaining capabilities.
+        # `None` is a pass too: it means the turn still falls through to the
+        # advisory model, which is how an open-ended question is answered.
+        answer = _answerer({**self.VISION_ONLY, "agent_available": True}).answer(
+            utterance)
+        assert answer is None or answer.topic != "motion_not_ready", utterance
+
+    def test_an_ambiguous_word_alone_is_not_a_movement_request(self) -> None:
+        # "Approach" and "navigate" also live in ordinary sentences. They only
+        # count as motion when they carry a destination, which is what an
+        # operator says to a robot ("navigate to the door") and not what a
+        # question about the world looks like.
+        for utterance in ("what is approaching", "how do I navigate a maze"):
+            answer = _answerer({**self.VISION_ONLY, "agent_available": True}).answer(
+                utterance)
+            assert answer is None or answer.topic != "motion_not_ready", utterance
 
 
 class TestRuntimeWiring:

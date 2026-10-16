@@ -41,6 +41,9 @@ def _real_ready_facts() -> PreflightFacts:
         camera_devices=["video0"],
         camera_frame_ok=True,
         camera_frame_source="real",
+        detector_enabled=True,
+        detector_configured=True,
+        detector_loaded=True,
         mic_devices=["USB PnP Sound Device"],
         speaker_devices=["bcm2835 Headphones"],
         mic_capture_ok=True,
@@ -170,9 +173,32 @@ class TestSafetyAndAiVerdicts:
     def test_real_all_green_facts_pass_every_component(self) -> None:
         results = evaluate(_real_ready_facts())
         assert {name: r.status for name, r in results.items()} == {
-            "ESP32": OK, "Sensors": OK, "Cameras": OK, "Audio": OK,
+            "ESP32": OK, "Sensors": OK, "Cameras": OK, "Vision": OK, "Audio": OK,
             "AI System": OK, "Safety": OK,
         }
+
+    def test_unloaded_detector_is_unknown_not_ok(self) -> None:
+        facts = _real_ready_facts()
+        facts.detector_loaded = False
+        assert evaluate(facts)["Vision"].status == UNKNOWN
+
+    def test_detector_load_failure_is_a_fault_with_the_reason(self) -> None:
+        facts = _real_ready_facts()
+        facts.detector_error = "onnxruntime is not installed"
+        result = evaluate(facts)["Vision"]
+        assert result.status == FAIL
+        assert "onnxruntime" in result.detail
+
+    def test_missing_detector_model_is_disabled_not_a_fault(self) -> None:
+        # A robot that answers visual questions through the slow vision model
+        # has a working camera, not a broken one. AGENTS.md rule: never dress an
+        # absent tool up as a hardware fault.
+        facts = _real_ready_facts()
+        facts.detector_configured = False
+        facts.detector_loaded = False
+        result = evaluate(facts)["Vision"]
+        assert result.status == DISABLED
+        assert worst_status({"Vision": result}) != FAIL
 
     def test_sonar_fault_flag_degrades_safety(self) -> None:
         facts = _real_ready_facts()
@@ -252,3 +278,62 @@ class TestOverall:
     ])
     def test_flag_decoding(self, flags: int | None, expected: list[str]) -> None:
         assert describe_flag_names(flags) == expected
+
+
+class TestVisionOnlyFacts:
+    """Vision-only mode: the drive system is absent, and the screen must say so.
+
+    The failure mode these tests pin is the opposite of a false green: an absent
+    ESP32 must not be reported as a dead one (a hardware fault the operator
+    would go hunting for), and it must not be reported as ready either.
+    """
+
+    def _facts(self) -> PreflightFacts:
+        facts = _real_ready_facts()
+        facts.mode = "vision-only"
+        facts.motion_available = False
+        # No link was opened, so nothing was ever probed or armed.
+        facts.esp32_ping_ok = False
+        facts.esp32_heartbeat_ok = False
+        facts.esp32_flags = None
+        facts.esp32_flag_names = []
+        facts.esp32_uptime_ms = None
+        facts.esp32_port = ""
+        facts.sonar = {}
+        facts.watchdog_armed = False
+        facts.gate_state = "disarmed"
+        facts.battery_mv = None
+        facts.battery_health = "unknown"
+        return facts
+
+    def test_absent_esp32_is_disabled_not_a_link_failure(self) -> None:
+        result = evaluate(self._facts())["ESP32"]
+        assert result.status == DISABLED
+        assert "vision-only" in result.detail
+        assert result.evidence["absent"] is True
+
+    def test_absent_sonar_is_disabled_not_a_blind_flank(self) -> None:
+        result = evaluate(self._facts())["Sensors"]
+        assert result.status == DISABLED
+        assert "no distance readings" in result.detail
+
+    def test_safety_reports_no_subject_for_the_watchdog(self) -> None:
+        result = evaluate(self._facts())["Safety"]
+        assert result.status == DISABLED
+        assert "no drive system" in result.detail
+
+    def test_camera_and_audio_still_read_real(self) -> None:
+        results = evaluate(self._facts())
+        assert results["Cameras"].status == OK
+        assert results["Audio"].status == OK
+        assert results["Vision"].status == OK
+
+    def test_latched_estop_still_outranks_vision_only(self) -> None:
+        facts = self._facts()
+        facts.estop_latched = True
+        assert evaluate(facts)["Safety"].status == FAIL
+
+    def test_unwritable_state_still_fails_vision_only(self) -> None:
+        facts = self._facts()
+        facts.state_writable = False
+        assert evaluate(facts)["Safety"].status == FAIL

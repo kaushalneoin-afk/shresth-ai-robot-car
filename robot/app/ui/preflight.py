@@ -27,15 +27,18 @@ DISABLED = "disabled"
 UNKNOWN = "unknown"
 FAIL = "fail"
 
-# `disabled` is deliberately NOT a fault for the banner. The only evaluator that
-# can produce it is the advisory AI row, and AGENTS.md forbids presenting a
-# model's availability as hardware status - so a robot with everything real and
+# `disabled` is deliberately NOT a fault for the banner. It means "this
+# subsystem is switched off or absent by design", and the rows that can produce
+# it are the advisory AI row, the fast-vision row, and - in vision-only mode -
+# the ESP32, Sensors and Safety rows. AGENTS.md forbids presenting a model's
+# availability as hardware status, so a robot with everything real and
 # `llm.enabled=false` must read "ok", not "Pre-flight: disabled". The row itself
-# still says DISABLED with its reason.
+# still says DISABLED with its reason, and vision-only mode additionally gets a
+# headline that says motion is unavailable rather than a green READY.
 SEVERITY = {OK: 0, DISABLED: 0, SIMULATED: 1, DEGRADED: 2, UNKNOWN: 3, FAIL: 4}
 
 # BootUI row names (see app.ui.boot.BootUI).
-COMPONENTS = ("ESP32", "Sensors", "Cameras", "Audio", "AI System", "Safety")
+COMPONENTS = ("ESP32", "Sensors", "Cameras", "Vision", "Audio", "AI System", "Safety")
 
 _FRONT_CHANNELS = ("front_left", "front_center", "front_right")
 
@@ -94,6 +97,12 @@ class PreflightFacts:
     camera_frame_source: str = ""
     camera_error: str = ""
 
+    # Fast vision tiers (the ONNX object/person detector, not the VLM)
+    detector_enabled: bool = False
+    detector_configured: bool = False
+    detector_loaded: bool = False
+    detector_error: str = ""
+
     # Audio
     mic_devices: list[str] = field(default_factory=list)
     speaker_devices: list[str] = field(default_factory=list)
@@ -105,6 +114,11 @@ class PreflightFacts:
     llm_model: str = ""
     ollama_reachable: bool | None = None
     ollama_version: str = ""
+
+    # Motion availability. False means no drive system exists in this process at
+    # all (vision-only mode): the ESP32 row then reports an absent chip, not a
+    # dead one, and the safety row reports a watchdog with no subject.
+    motion_available: bool = True
 
     # Safety / runtime
     robot_state: str = ""
@@ -128,7 +142,16 @@ def _esp32(f: PreflightFacts) -> ComponentResult:
         "flags": flags,
         "flags_named": list(f.esp32_flag_names),
         "port": f.esp32_port,
+        "absent": not f.motion_available,
     }
+    if not f.motion_available:
+        # Vision-only mode: the chip was never wired into this process. Calling
+        # this FAIL would be a hardware verdict about a device nobody asked for;
+        # calling it OK would claim a link. `disabled` with the reason is the
+        # only honest third state, and motors are separately reported as off.
+        return ComponentResult("ESP32", DISABLED,
+                               "not connected (vision-only mode): no controller link",
+                               f.simulated_backends, evidence)
     if f.esp32_ping_ok is None and f.esp32_heartbeat_ok is None:
         return ComponentResult("ESP32", UNKNOWN, "link not probed",
                                f.simulated_backends, evidence)
@@ -152,7 +175,16 @@ def _esp32(f: PreflightFacts) -> ComponentResult:
 
 
 def _sensors(f: PreflightFacts) -> ComponentResult:
-    evidence = {"channels": dict(f.sonar), "error": f.sonar_error}
+    evidence = {"channels": dict(f.sonar), "error": f.sonar_error,
+                "absent": not f.motion_available}
+    if not f.motion_available:
+        # The sonar heads live on the ESP32, so in vision-only mode there are no
+        # distances to score. Unknown-but-possible and absent-by-design are not
+        # the same message to an operator standing at the bench.
+        return ComponentResult("Sensors", DISABLED,
+                               "ultrasonic not connected (vision-only mode): "
+                               "no distance readings exist",
+                               f.simulated_backends, evidence)
     if f.sonar_error:
         return ComponentResult("Sensors", FAIL, f"scan failed: {f.sonar_error}",
                                f.simulated_backends, evidence)
@@ -219,6 +251,36 @@ def _device_label(names: list[str]) -> str:
     return first if len(names) == 1 else f"{first} +{len(names) - 1}"
 
 
+def _vision(f: PreflightFacts) -> ComponentResult:
+    """The fast vision tiers - a tool availability verdict, never a hardware one.
+
+    AGENTS.md forbids presenting a model's availability as hardware status, so
+    this row is `disabled` (severity-neutral) when no detector is configured: an
+    operator with a working camera and no ONNX model has a robot that still
+    answers visual questions, just through the slow vision model instead.
+    """
+    evidence = {"enabled": f.detector_enabled, "configured": f.detector_configured,
+                "loaded": f.detector_loaded, "error": f.detector_error}
+    if f.detector_error:
+        return ComponentResult("Vision", FAIL, f"detector failed to load: {f.detector_error}",
+                               f.simulated_backends, evidence)
+    if not f.detector_enabled:
+        return ComponentResult("Vision", DISABLED,
+                               "fast tiers off: visual questions use the vision model",
+                               f.simulated_backends, evidence)
+    if not f.detector_configured:
+        return ComponentResult("Vision", DISABLED,
+                               "no detector model configured: object and person "
+                               "questions fall back to the vision model",
+                               f.simulated_backends, evidence)
+    if not f.detector_loaded:
+        return ComponentResult("Vision", UNKNOWN, "detector configured, not loaded yet",
+                               f.simulated_backends, evidence)
+    return ComponentResult("Vision", _sim_or_ok(f.simulated_backends, ""),
+                           f"{'sim ' if f.simulated_backends else 'real '}ONNX detector loaded",
+                           f.simulated_backends, evidence)
+
+
 def _audio(f: PreflightFacts) -> ComponentResult:
     evidence = {"mic_devices": list(f.mic_devices), "speaker_devices": list(f.speaker_devices),
                 "capture_ok": f.mic_capture_ok, "error": f.audio_error}
@@ -266,15 +328,27 @@ def _safety(f: PreflightFacts) -> ComponentResult:
     evidence = {"robot_state": f.robot_state, "gate_state": f.gate_state,
                 "estop_latched": f.estop_latched, "watchdog_armed": f.watchdog_armed,
                 "battery_protection_enabled": f.battery_protection_enabled,
-                "sonar_fault": "SONAR_FAULT" in f.esp32_flag_names}
+                "sonar_fault": "SONAR_FAULT" in f.esp32_flag_names,
+                "motion_available": f.motion_available}
     if f.estop_latched:
         return ComponentResult("Safety", FAIL, f"e-stop latched (state={f.robot_state})",
                                f.simulated_backends, evidence)
+    if not f.state_writable:
+        # Applies to every mode: a robot that cannot persist its state is broken
+        # whether or not it can currently move.
+        return ComponentResult("Safety", FAIL, "state store not writable",
+                               f.simulated_backends, evidence)
+    if not f.motion_available:
+        # Nothing to protect: there is no duty path in this process, so the
+        # heartbeat watchdog has no subject and the gate has no wire. The row
+        # says so instead of failing an unarmed watchdog that was never armed.
+        return ComponentResult("Safety", DISABLED,
+                               f"motion disabled (vision-only): no drive system "
+                               f"exists, so the watchdog has nothing to watch "
+                               f"(state={f.robot_state or 'unknown'})",
+                               f.simulated_backends, evidence)
     if f.watchdog_armed is False:
         return ComponentResult("Safety", FAIL, "heartbeat watchdog is not armed",
-                               f.simulated_backends, evidence)
-    if not f.state_writable:
-        return ComponentResult("Safety", FAIL, "state store not writable",
                                f.simulated_backends, evidence)
     problems: list[str] = []
     if "SONAR_FAULT" in f.esp32_flag_names:
@@ -300,6 +374,7 @@ _EVALUATORS = {
     "ESP32": _esp32,
     "Sensors": _sensors,
     "Cameras": _cameras,
+    "Vision": _vision,
     "Audio": _audio,
     "AI System": _ai,
     "Safety": _safety,
@@ -307,7 +382,7 @@ _EVALUATORS = {
 
 
 def evaluate(facts: PreflightFacts) -> dict[str, ComponentResult]:
-    """Evaluate all six boot-screen components from collected facts."""
+    """Evaluate every boot-screen component from collected facts."""
     return {name: _EVALUATORS[name](facts) for name in COMPONENTS}
 
 

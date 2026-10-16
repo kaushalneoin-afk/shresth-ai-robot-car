@@ -21,7 +21,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from app.ai.answer import looks_like_question
+from app.ai.answer import MOTION_DISABLED_SPEECH, looks_like_question
 from app.communication.protocol import StatusFlags
 from app.config.environment import EnvironmentConfig, load_environment
 from app.config.loader import load_hardware_config, load_robot_config
@@ -44,6 +44,7 @@ from app.diagnostics.battery import BatteryHealth
 from app.diagnostics.health_monitor import HealthMonitor
 from app.diagnostics.logging_setup import get_logger, setup_logging
 from app.diagnostics.startup import StartupDiagnostics
+from app.hardware.disabled import MOTION_DISABLED_REASON
 from app.safety.models import LinearAngular
 
 logger = get_logger("main")
@@ -210,8 +211,9 @@ class RobotRuntime:
         self.state.enter_ready(reason=self._boot_reason())
         self._started = True
         self.status_set_phase("ready")
-        logger.info("robot READY (mode=%s simulated=%s)",
-                    self.mode.value, self.hardware.simulated)
+        logger.info("robot READY (mode=%s simulated=%s motion_available=%s)",
+                    self.mode.value, self.hardware.simulated,
+                    self.hardware.motion_available)
 
         # Construct the AI agent if enabled in config
         self.agent = _build_agent(self)
@@ -235,6 +237,16 @@ class RobotRuntime:
         duty value on the wire while the chassis is unverified. The spoken
         "I am not ready to move" is only honest because this runs first.
         """
+        if self.mode is RobotMode.VISION_ONLY:
+            # Nothing to disarm: the motor controller in this mode has no gate
+            # and no link behind it, so motion is unavailable by construction
+            # rather than by policy. Logged so a reviewer can tell the two apart.
+            logger.warning(
+                "vision-only mode: no drive system exists in this process, so "
+                "motion requests are refused by the absent controller, not by a "
+                "disarmed gate"
+            )
+            return
         if self.config.motion_ready:
             return
         self.registry.motors.disarm("operator has declared the drive system not ready")
@@ -293,11 +305,20 @@ class RobotRuntime:
                      "mic_ok": probed.mic_capture_ok is True}
 
         worker = self.agent_worker
+        detector: dict = {"loaded": False, "enabled": False}
+        try:
+            detector = dict(self.agent.detector_facts()) if self.agent is not None else detector
+        except Exception:  # noqa: BLE001 - a status snapshot never raises
+            logger.debug("detector facts unavailable", exc_info=True)
         return {
             "lifecycle_state": self.state.state.value,
             "gate_state": self.registry.motors.gate_state().value,
             "mode": self.mode.value,
             "simulated": bool(self.hardware.simulated),
+            # False when the process holds no drive system at all (vision-only).
+            # Distinct from `motion_ready`, which is the operator's declaration
+            # about hardware that exists.
+            "motion_available": bool(self.hardware.motion_available),
             "battery_mv": report.battery_mv if report else None,
             "front_clearance_cm": report.front_clearance_cm if report else None,
             "clearances_cm": clearances,
@@ -312,12 +333,24 @@ class RobotRuntime:
             "camera": camera,
             "audio": audio,
             "vision_available": worker is not None and self.config.llm.vision_enabled,
+            # The fast vision tiers are a third thing again: a loaded detector
+            # answers bounded questions from a live frame with no model at all,
+            # and the spoken status must not claim blindness while it is running.
+            "detector_loaded": bool(detector.get("loaded")),
+            "detector_enabled": bool(detector.get("enabled")),
             # True when a model turn can actually be taken: the answerer stops
             # pre-empting open questions with "I did not catch that" once it is.
             "agent_available": worker is not None,
         }
 
     def _boot_reason(self) -> str:
+        if self.mode is RobotMode.VISION_ONLY:
+            # "READY" alone would be a lie in this mode: the perception stack is
+            # up, and the drive system does not exist. The reason string is what
+            # the state machine and the journal both carry forward, so it states
+            # the missing half instead of leaving the reader to infer it.
+            return ("vision-only startup ok (real camera and audio; ESP32 not "
+                    "connected; motion unavailable)")
         sim = "simulated backends" if self.hardware.simulated else "real hardware backends"
         return f"startup ok ({sim})"
 
@@ -396,12 +429,13 @@ class RobotRuntime:
             logger.info("voice stages: %s", stages)
             if not self.config.voice.enabled:
                 return
-            if self.mode is not RobotMode.HARDWARE_TEST:
+            if not self.mode.has_real_perception:
                 # Real ALSA is hardware. A dev or simulation run that opens
                 # `plughw:3,0` steals the microphone from the running appliance,
                 # and then reads the busy device back as a dead one. The
-                # listener therefore starts only where real backends are
-                # allowed at all - same rule as the motor factory.
+                # listener therefore starts only where real perception devices
+                # are allowed at all - hardware-test and vision-only, never dev
+                # or simulation.
                 logger.info("voice listener not started in %s mode",
                             self.mode.value)
                 return
@@ -566,6 +600,15 @@ class RobotRuntime:
             kind = CommandKind.STOP if is_stop else CommandKind.MISSION
             result = self.submit(command=RobotCommand(kind=kind,
                                                       payload={"text": utterance}))
+            if result.motion_refused:
+                # Spoken as itself and *not* handed to the model. A language
+                # model answering "sure, I will head there" to a movement request
+                # in a mode that has no wheels is the failure this guard exists to
+                # stop, and the layer underneath has already refused to plan.
+                logger.info("voice motion request refused (no drive system): %s",
+                            utterance)
+                service.reply(MOTION_DISABLED_SPEECH)
+                continue
             if not result.ok and self._request_agent(utterance):
                 # The model owns this turn now. Reading out the planner's
                 # refusal first would mean apologising for a request the AI may
@@ -690,10 +733,17 @@ class RobotRuntime:
             hb_ok = self.registry.esp32.heartbeat_ok()
             if self.status_feed is not None:
                 self.status_feed.on_heartbeat(hb_ok)
-            if hb_ok:
+            # The heartbeat watchdog guards a link that was opened. In vision-only
+            # no link exists, so arming it would latch an e-stop about a chip that
+            # was never there and take the state machine out of READY while the
+            # camera and microphone were working fine. `motion_available` is the
+            # honest subject check: no drive system, nothing for the watchdog to
+            # watch. Every mode that has a link behaves exactly as before.
+            watch_the_link = self.hardware is None or self.hardware.motion_available
+            if watch_the_link and hb_ok:
                 self._arm_heartbeat_watchdog(now=time.monotonic())
                 self.watchdogs.heartbeat.feed()
-            elif time.monotonic() >= self._heartbeat_deadline:
+            elif watch_the_link and time.monotonic() >= self._heartbeat_deadline:
                 # The grace window is over and the link is not answering. Arm it
                 # now so the watchdog owns the failure instead of the boot race
                 # hiding it forever.
@@ -710,7 +760,9 @@ class RobotRuntime:
             report = self.health.sample()
             events.append("health")
             if (self.config.battery.protect_motion
-                    and report.battery_health in (BatteryHealth.LOW, BatteryHealth.CRITICAL)):
+                    and self.hardware.motion_available
+                    and report.battery_health in (BatteryHealth.LOW,
+                                                  BatteryHealth.CRITICAL)):
                 self.registry.motors.emergency_stop(
                     "battery", f"battery {report.battery_health.value} "
                                f"({report.battery_mv} mV)"
@@ -822,6 +874,17 @@ class RobotRuntime:
             return CommandResult(command=cmd, ok=False,
                                  detail=f"robot is {self.state.state.value}; not ready")
 
+        # Vision-only: no drive system exists in this process, so a raw velocity
+        # command is refused here rather than at the gate. STOP, ESTOP and QUERY
+        # are deliberately excluded - halting and asking are always available.
+        # `DisabledMotorController` refuses the same request one layer down, so a
+        # caller that reaches around this boundary still cannot move.
+        if cmd.kind is CommandKind.MOVE and not self.registry.motion_available:
+            return CommandResult(
+                command=cmd, ok=False, motion_refused=True,
+                detail=MOTION_DISABLED_REASON,
+            )
+
         if cmd.kind is CommandKind.MOVE:
             target = LinearAngular(
                 linear_mps=float(cmd.payload.get("linear_mps", 0.0)),
@@ -849,6 +912,16 @@ class RobotRuntime:
             if mission_name is None:
                 result = CommandResult(cmd, ok=False,
                                        detail="mission requires payload 'text' -> a known mission")
+            elif not self.registry.motion_available:
+                # The request was understood as a mission, and every mission this
+                # robot knows how to plan is a physical one - patrol, follow,
+                # return-to-dock. So it is refused before `plan()` runs, and no
+                # route, mission record or velocity intent is ever produced. An
+                # utterance that is *not* a mission (a question, small talk)
+                # falls through to the branch above untouched and keeps reaching
+                # the advisory model, which is what makes chat survive the mode.
+                result = CommandResult(cmd, ok=False, motion_refused=True,
+                                       detail=MOTION_DISABLED_REASON)
             else:
                 try:
                     from app.ai.intent import UserIntent

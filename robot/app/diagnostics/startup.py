@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Protocol
 from app.config.models import RobotConfig
 from app.core.modes import RobotMode
 from app.diagnostics.health import collect_health
+from app.hardware.disabled import MOTION_DISABLED_REASON
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     # `HardwareBundle` is used in annotations only, and `from __future__ import
@@ -99,7 +100,15 @@ class StartupDiagnostics:
         self.state_writable = state_writable
 
     def run(self) -> StartupReport:
-        snap = collect_health(self.mode.value, simulated=["all backends"], real=[])
+        vision_only = self.mode is RobotMode.VISION_ONLY
+        snap = collect_health(
+            self.mode.value,
+            # Vision-only genuinely has real cameras attached, so claiming "all
+            # backends simulated" here would be false in the opposite direction
+            # from every other mode.
+            simulated=[] if vision_only else ["all backends"],
+            real=["camera"] if vision_only else [],
+        )
         checks: list[StartupCheck] = []
 
         checks.append(
@@ -110,8 +119,12 @@ class StartupDiagnostics:
             )
         )
         checks.append(
+            # `is_simulated` is the mode's privilege level, not a claim about the
+            # backends: vision-only runs real capture over absent motion backends,
+            # so the boot line states both facts instead of one ambiguous flag.
             StartupCheck("mode", ok=True, detail=f"mode={self.mode.value} "
-                        f"simulated={self.mode.is_simulated}")
+                        f"backends={'simulated' if self.hardware.simulated else 'real'} "
+                        f"motion={'available' if self.mode.motion_available else 'UNAVAILABLE'}")
         )
         checks.append(StartupCheck("backends", ok=bool(self.hardware),
                                     detail=str(self.hardware)))
@@ -126,27 +139,41 @@ class StartupDiagnostics:
             esp32_ok = self.esp32.ping()
         except Exception as exc:  # noqa: BLE001 - report, don't die in diagnostics
             logger.warning("esp32 ping raised: %s", exc)
+        esp32_detail = (
+            "ESP32 reachable (real)" if esp32_ok and not self.hardware.simulated
+            else "ESP32 reachable (simulated)" if esp32_ok
+            else ("ESP32 not connected (vision-only mode: no motor link was "
+                  "opened, so motion is unavailable)" if vision_only
+                  else "ESP32 not reachable")
+        )
         checks.append(
             StartupCheck(
                 "esp32-link",
                 ok=esp32_ok,
-                detail=(
-                    "ESP32 reachable (real)" if esp32_ok and not self.hardware.simulated
-                    else "ESP32 reachable (simulated)" if esp32_ok
-                    else "ESP32 not reachable"
-                ),
+                detail=esp32_detail,
+                # In vision-only the chip is absent by design, so this is a
+                # stated fact rather than a fault: it must not block the
+                # perception stack, and it must not be quietly reported as fine.
+                critical=not vision_only,
             )
         )
+        if vision_only:
+            checks.append(
+                StartupCheck("motion", ok=False, critical=False,
+                             detail=MOTION_DISABLED_REASON)
+            )
 
         try:
             mv = self.esp32.read_battery_mv()
             sim = " (simulated)" if self.hardware.simulated else ""
             checks.append(StartupCheck("battery", ok=mv is not None,
-                                        detail=f"battery {mv} mV{sim}"))
+                                       detail=f"battery {mv} mV{sim}",
+                                       critical=not vision_only))
         except Exception as exc:  # noqa: BLE001
             logger.warning("battery read raised: %s", exc)
             checks.append(StartupCheck("battery", ok=False,
-                                        detail=f"battery read failed: {exc}"))
+                                        detail=f"battery read failed: {exc}",
+                                        critical=not vision_only))
 
         checks.append(StartupCheck("state-dir", ok=self.state_writable,
                                     detail="robot state persistence writable"

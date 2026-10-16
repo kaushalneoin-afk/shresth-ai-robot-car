@@ -199,6 +199,22 @@ def test_dev_mode_never_opens_real_backends():
     pipe.close()
 
 
+def test_vision_only_mode_opens_real_backends(monkeypatch):
+    # The more dangerous half of the same regression: real capture used to be
+    # keyed on `hardware-test` alone, so a vision-only run pulled *synthetic
+    # pixels* off live glass and every spoken answer described a fake scene.
+    import app.perception.vision.multicam as multicam_mod
+
+    monkeypatch.setattr(multicam_mod, "PiCameraBackend",
+                        lambda **kwargs: _FakeRealBackend(
+                            name=f"pi{kwargs.get('resolved', {}).get('Num', -1)}"))
+    pipe = build_multicam_pipeline(_dual_config(), cameras=BOTH, mode="vision-only")
+    pipe.open()
+    assert pipe.human.grab().simulated is False
+    assert pipe.ground.grab().simulated is False
+    pipe.close()
+
+
 # --------------------------------------------------------------------------- #
 # One role unavailable while the other stays healthy
 # --------------------------------------------------------------------------- #

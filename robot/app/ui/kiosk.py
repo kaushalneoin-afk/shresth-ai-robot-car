@@ -137,6 +137,15 @@ class KioskView:
         if snapshot.get("simulated"):
             banner = "SIMULATED BACKENDS - no hardware values on this screen"
             banner_color = "warn"
+        if connected and snapshot.get("motion_available", True) is False:
+            # A vision-only build must never read as a fully ready robot: the
+            # perception rows can all be green while the drive system does not
+            # exist in this process at all. The headline names the missing half
+            # rather than leaving the operator to infer it from a row.
+            headline = "VISION ONLY"
+            banner = ("AI, voice and camera active - ESP32 not connected, so "
+                      "motors and navigation are unavailable")
+            banner_color = "warn"
         return cls(
             rows=rows,
             face_state=face_state,
@@ -182,6 +191,47 @@ class KioskView:
 
 def format_snapshot(snapshot: dict[str, Any] | None) -> str:
     return KioskView.from_snapshot(snapshot).format_text()
+
+
+def estop_circle(width: int, height: int) -> tuple[int, int, int]:
+    """Centre and radius of the E-STOP button for a panel of this size."""
+    r = int(height * 0.11)
+    return width - r - 24, height - r - 18, r
+
+
+def estop_box(width: int, height: int) -> tuple[int, int, int, int]:
+    """left, top, right, bottom of the button's bounding box."""
+    cx, cy, r = estop_circle(width, height)
+    return cx - r, cy - r, cx + r, cy + r
+
+
+def row_geometry(width: int, height: int, count: int) -> list[tuple[int, int, int]]:
+    """(name_y, text_left, detail_y) for each status row, top to bottom.
+
+    One function because the test that proves a verdict clears the E-STOP button
+    has to lay the rows out exactly the way the panel does.
+    """
+    left = int(width * 0.46)
+    top = int(height * 0.20)
+    row_h = int(height * 0.115)
+    return [(top + index * row_h, left + 34, top + index * row_h + 26)
+            for index in range(count)]
+
+
+def row_text_px(*, width: int, height: int, text_left: int, band_top: int,
+                band_bottom: int, right_margin: int = 58) -> int:
+    """How wide a status row may be, given that the E-STOP button is painted on top.
+
+    The button is drawn after the rows, so a verdict running under it is a verdict
+    nobody reads - and the bottom row is the one that carries the Safety reason.
+    Measured on the device 2026-10-16: on the 1024x600 panel the Safety detail was
+    half covered, which is exactly the row vision-only must not hide.
+    """
+    e_left, e_top, _e_right, e_bottom = estop_box(width, height)
+    limit = width - right_margin
+    if band_bottom > e_top and band_top < e_bottom:
+        limit = min(limit, e_left - 8)
+    return max(0, limit - text_left)
 
 
 class PygameKiosk:
@@ -302,8 +352,7 @@ class PygameKiosk:
         return (pos[0] - cx) ** 2 + (pos[1] - cy) ** 2 <= r ** 2
 
     def estop_geometry(self) -> tuple[int, int, int]:
-        r = int(self.height * 0.11)
-        return self.width - r - 24, self.height - r - 18, r
+        return estop_circle(self.width, self.height)
 
     def _advance_face(self) -> None:
         now = time.monotonic()
@@ -433,12 +482,10 @@ class PygameKiosk:
     def _draw_rows(self, view: KioskView) -> None:
         pygame = self.pg
         left = int(self.width * 0.46)
-        top = int(self.height * 0.20)
-        row_h = int(self.height * 0.115)
         name_font = self.font(24)
         detail_font = self.font(15)
-        for index, row in enumerate(view.rows):
-            y = top + index * row_h
+        bands = row_geometry(self.width, self.height, len(view.rows))
+        for (y, text_left, band_top), row in zip(bands, view.rows, strict=True):
             colour = STATUS_COLORS.get(row.status, (150, 160, 180))
             glyph = STATUS_GLYPHS.get(row.status, "?")
             pygame.draw.circle(self.screen, colour, (left + 12, y + 14), 11, 2)
@@ -448,10 +495,12 @@ class PygameKiosk:
             detail = row.detail
             if row.simulated and row.status != "simulated":
                 detail = f"SIMULATED  {detail}"
-            text = self._fit(row.status.upper() + "  " + detail, detail_font,
-                             self.width - left - 58)
+            max_px = row_text_px(width=self.width, height=self.height,
+                                 text_left=text_left, band_top=band_top,
+                                 band_bottom=band_top + detail_font.get_height())
+            text = self._fit(row.status.upper() + "  " + detail, detail_font, max_px)
             self.screen.blit(detail_font.render(text, True, (176, 188, 210)),
-                             (left + 34, y + 26))
+                             (text_left, band_top))
 
     def _draw_metrics(self, view: KioskView) -> None:
         metrics = view.metrics or {}
@@ -487,4 +536,5 @@ class PygameKiosk:
         self.screen.blit(text, (cx - text.get_width() // 2, cy - text.get_height() // 2))
 
 
-__all__ = ["ComponentRow", "KioskView", "PygameKiosk", "format_snapshot"]
+__all__ = ["ComponentRow", "KioskView", "PygameKiosk", "estop_box", "format_snapshot",
+           "row_geometry", "row_text_px"]

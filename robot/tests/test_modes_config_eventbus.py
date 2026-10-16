@@ -38,6 +38,28 @@ class TestModes:
         assert not RobotMode.DEV.is_hardware
         assert RobotMode.DEV.is_simulated
 
+    def test_vision_only_is_resolvable(self) -> None:
+        assert resolve_mode("vision-only") is RobotMode.VISION_ONLY
+
+    def test_vision_only_opens_real_perception_without_motion(self) -> None:
+        # The whole point of the mode: real capture, and no drive system to
+        # command. Both halves must hold or the mode is either useless or unsafe.
+        assert RobotMode.VISION_ONLY.has_real_perception
+        assert RobotMode.VISION_ONLY.motion_available is False
+
+    def test_vision_only_does_not_claim_hardware_mode(self) -> None:
+        # `is_hardware` gates the ESP32 link, motor frames and the GPIO page. A
+        # mode with no controller must never acquire those privileges.
+        assert RobotMode.VISION_ONLY.is_hardware is False
+        assert RobotMode.HARDWARE_TEST.is_hardware is True
+        assert RobotMode.HARDWARE_TEST.motion_available is True
+
+    def test_real_perception_modes_matches_the_camera_gate(self) -> None:
+        from app.core.modes import REAL_PERCEPTION_MODES
+
+        assert set(REAL_PERCEPTION_MODES) == {m.value for m in RobotMode
+                                              if m.has_real_perception}
+
 
 class TestConfig:
     def test_default_robot_config_loads(self) -> None:

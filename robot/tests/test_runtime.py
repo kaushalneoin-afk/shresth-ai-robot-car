@@ -116,6 +116,88 @@ class TestCommandDispatch:
         assert seen[-1]["ok"] is True
 
 
+class TestNoDriveCommandGuard:
+    """`submit()` itself refuses motion when the process has no drive system.
+
+    The runtime is built in dev mode and then given the vision-only wiring - the
+    composition root is covered in `test_vision_only_mode.py`, and it cannot be
+    built off a Pi. What is under test here is the dispatch boundary: the
+    refusal happens in application logic, so it does not depend on the screen,
+    the voice regex, or a language model recognising its own limits.
+    """
+
+    @pytest.fixture
+    def no_drive(self, runtime: RobotRuntime) -> RobotRuntime:
+        from app.controllers.disabled import (
+            DisabledMissionController,
+            DisabledNavigationController,
+        )
+
+        runtime.registry.motion_available = False
+        runtime.registry.mission = DisabledMissionController()
+        runtime.registry.navigation = DisabledNavigationController(
+            runtime.registry.motors
+        )
+        return runtime
+
+    def test_a_velocity_command_is_refused_before_the_gate(
+        self, no_drive: RobotRuntime
+    ) -> None:
+        result = no_drive.submit(RobotCommand.move(linear_mps=0.3))
+        assert result.ok is False
+        assert result.motion_refused is True
+        assert "vision-only" in result.detail
+        assert no_drive.watchdogs.command.armed is False
+        # The motor controller was never reached, so no decision was even made.
+        assert no_drive.registry.motors.last_decision() is None
+
+    def test_a_mission_is_refused_before_any_planner(
+        self, no_drive: RobotRuntime
+    ) -> None:
+        from app.hardware.disabled import MotionDisabledError
+        from app.navigation.models import Waypoint
+
+        result = no_drive.submit(RobotCommand.mission(text="patrol the dock"))
+        assert result.ok is False
+        assert result.motion_refused is True
+        assert result.plan is None
+        assert no_drive.registry.mission.records() == []
+        # And the object that would follow a plan up cannot be armed either.
+        with pytest.raises(MotionDisabledError):
+            no_drive.registry.navigation.route(
+                [Waypoint(label="wp1", x_m=1.0, y_m=0.0)]
+            )
+
+    def test_halting_and_asking_survive_the_guard(
+        self, no_drive: RobotRuntime
+    ) -> None:
+        assert no_drive.submit(RobotCommand.stop()).ok is True
+        query = no_drive.submit(RobotCommand.query())
+        assert query.ok is True
+        assert query.motion_refused is False
+        assert no_drive.submit(RobotCommand.estop(reason="bench")).ok is True
+
+    def test_an_utterance_that_is_not_a_motion_request_is_not_refused_as_one(
+        self, no_drive: RobotRuntime
+    ) -> None:
+        # The boundary the brief cares about: a request that contains no mission
+        # must keep failing the way it always did, so the advisory model can
+        # still take the turn. Answering "I cannot move" to a question would
+        # break the one thing this mode is for.
+        result = no_drive.submit(RobotCommand.mission(text="dance on the ceiling"))
+        assert result.motion_refused is False
+        assert "mission requires payload" in result.detail
+
+    def test_the_refusal_is_published_on_the_bus(
+        self, no_drive: RobotRuntime
+    ) -> None:
+        seen: list[dict] = []
+        no_drive.bus.subscribe("command.result", lambda _t, p: seen.append(p))
+        no_drive.submit(RobotCommand.mission(text="follow me"))
+        assert seen[-1]["ok"] is False
+        assert "vision-only" in seen[-1]["detail"]
+
+
 def _protecting_runtime(tmp_path, monkeypatch) -> RobotRuntime:
     """A runtime whose battery motion protection is EXPLICITLY on (the model
     default) regardless of robot.default.yaml's advisory override."""

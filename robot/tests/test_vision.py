@@ -21,7 +21,7 @@ from app.perception.vision.counting import ObjectCounter
 from app.perception.vision.detection import ActiveDetector, MotionDetector
 from app.perception.vision.models import Detection, PerceptionReport
 from app.perception.vision.pipeline import VisionPipeline
-from app.perception.vision.preprocess import resize, to_gray
+from app.perception.vision.preprocess import downsample, resize, to_gray
 from app.perception.vision.scene import analyze_frame
 from app.perception.vision.tracking import Tracker, iou
 
@@ -93,6 +93,13 @@ class TestPreprocess:
         gray = to_gray(_frame(24, 32))
         assert gray.shape == (24, 32)
         assert gray.dtype == np.uint8
+
+    def test_downsample_bounds_the_longer_edge(self):
+        small = downsample(_frame(480, 640), 320)
+        assert small.shape[:2] == (240, 320)
+        # Already-small frames are returned untouched, not upscaled.
+        assert downsample(_frame(100, 120), 320).shape[:2] == (100, 120)
+        assert downsample(_frame(100, 120), 0).shape[:2] == (100, 120)
 
 
 # --------------------------------------------------------------------------- #

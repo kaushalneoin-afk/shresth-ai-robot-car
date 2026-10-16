@@ -90,6 +90,10 @@ class StatusBoard:
     results: dict[str, ComponentResult] = field(default_factory=dict)
     mode: str = "dev"
     simulated: bool = True
+    # False in vision-only mode: no ESP32 link, so no duty path exists at all.
+    # Kept separate from `simulated`, because a mock controller and an absent
+    # one are different claims about the machine.
+    motion_available: bool = True
     robot_state: str = ""
     gate_state: str = ""
     boot_phase: str = "booting"
@@ -142,6 +146,7 @@ class StatusBoard:
             mode=self.mode,
             simulated_backends=self.simulated,
             state_writable=self.facts.state_writable,
+            motion_available=self.motion_available,
             esp32_ping_ok=self.facts.esp32_ping_ok,
             esp32_heartbeat_ok=self.heartbeat_ok,
             esp32_flags=self.esp32_flags,
@@ -158,6 +163,10 @@ class StatusBoard:
             camera_frame_ok=self.facts.camera_frame_ok,
             camera_frame_source=self.facts.camera_frame_source,
             camera_error=self.facts.camera_error,
+            detector_enabled=self.facts.detector_enabled,
+            detector_configured=self.facts.detector_configured,
+            detector_loaded=self.facts.detector_loaded,
+            detector_error=self.facts.detector_error,
             mic_devices=list(self.facts.mic_devices),
             speaker_devices=list(self.facts.speaker_devices),
             mic_capture_ok=self.facts.mic_capture_ok,
@@ -214,6 +223,7 @@ class StatusBoard:
                 "pid": self.pid,
                 "mode": self.mode,
                 "simulated": self.simulated,
+                "motion_available": self.motion_available,
                 "robot_state": self.robot_state,
                 "gate_state": self.gate_state,
                 "boot_phase": self.boot_phase,
