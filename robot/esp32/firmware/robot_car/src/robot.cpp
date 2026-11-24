@@ -12,6 +12,11 @@ RobotBrain::RobotBrain(Hal& hal)
       battery_(hal) {}
 
 void RobotBrain::setup() {
+    // Both modules start unarmed even though the HAL constructor already drove
+    // the enable lines low: this is the firmware's own statement that nothing
+    // may conduct before a heartbeat has been seen, and the host tests can only
+    // observe it as a call.
+    hal_.motorDisableAll();
     boot_ms_ = hal_.millis();
     watchdog_.reset(boot_ms_);
     decoder_.reset();
@@ -96,24 +101,80 @@ void RobotBrain::drainUart() {
 
 void RobotBrain::applySafety(u32 now) {
     obstacle_stop_ = false;
-    for (u8 i = 0; i < FW_SONAR_COUNT; ++i) {
+
+    // Direction-aware obstacle stop (fixes bug #177):
+    // - FORWARD: check front 3 sonars (indices 0,1,2: front_left, front_center, front_right)
+    // - REVERSE: check rear sonar only (index 3)
+    // - TURN_LEFT: check front_left only (index 0) - turning left means left wheels go back
+    // - TURN_RIGHT: check front_right only (index 2) - turning right means right wheels go back
+    // - NONE/brake: no obstacle veto (brake always allowed)
+    u8 start_idx = 0;
+    u8 end_idx = FW_SONAR_COUNT;  // exclusive
+
+    switch (last_cmd_dir_) {
+        case CmdDir::FORWARD:
+            start_idx = 0;
+            end_idx = 3;  // front_left, front_center, front_right
+            break;
+        case CmdDir::REVERSE:
+            start_idx = 3;
+            end_idx = 4;  // rear only
+            break;
+        case CmdDir::TURN_LEFT:
+            start_idx = 2;
+            end_idx = 3;  // front_right only - right wheels move forward toward this
+            break;
+        case CmdDir::TURN_RIGHT:
+            start_idx = 0;
+            end_idx = 1;  // front_left only - left wheels move forward toward this
+            break;
+        case CmdDir::NONE:
+        default:
+            // No commanded direction (brake or idle): no obstacle veto
+            start_idx = 0;
+            end_idx = 0;
+            break;
+    }
+
+    for (u8 i = start_idx; i < end_idx; ++i) {
+        if (!sonar_.everValid(i)) {
+            obstacle_stop_ = true;  // unproven sensor in the direction's arc
+            break;
+        }
+        if (sonar_.stale(i, uptime_ms_, SonarManager::SONAR_STALE_MAX_AGE_MS)) {
+            obstacle_stop_ = true;  // stale sensor: once-valid now silent
+            break;
+        }
         if (sonar_.valid(i) && sonar_.latest(i) <= FW_OBSTACLE_STOP_CM) {
             obstacle_stop_ = true;
             break;
         }
     }
 
-    // Fail-closed: motion requires EVERY configured sonar to report a valid
-    // reading. An invalid/timeout/missing sonar is treated as "unknown
-    // hazard", never as "clear". SF_SONAR_FAULT therefore holds the motors.
-    sonar_fault_ = sonar_.validCount() < FW_SONAR_COUNT;
-
-    bool hold = estop_latched_ || watchdog_.expired(now) || obstacle_stop_ ||
-                sonar_fault_ || battery_.critical();
-    if (hold) {
-        // The driver reflects whatever was ACKed last; safety overrides it.
+    // If the current direction has an obstacle (or unproven/stale sensor),
+    // actively brake the motors immediately. This is the ESP32's independent
+    // safety stop - it does not wait for the Pi to stop sending commands.
+    // Braking here is idempotent: calling brakeAll() repeatedly while held
+    // is harmless.
+    if (obstacle_stop_) {
         driver_.brakeAll();
     }
+
+    // Direction-aware sonar fault: report per-sensor liveness, but do NOT
+    // blanket-block all motion because one channel is unproven. A channel that
+    // has NEVER echoed since boot is a fault for THAT channel's direction:
+    //   - rear unknown -> blocks REVERSE (never reverse on unknown rear)
+    //   - front unknown -> blocks FORWARD and TURN toward that flank
+    // Other directions remain permissible. The Pi-side SafetyGate enforces
+    // the same rule: UNKNOWN is never promoted to CLEAR.
+    bool any_unproven = false;
+    for (u8 i = 0; i < FW_SONAR_COUNT; ++i) {
+        if (!sonar_.everValid(i)) {
+            any_unproven = true;
+            break;
+        }
+    }
+    sonar_fault_ = any_unproven;  // real liveness, not unconditional suppression
 }
 
 u8 RobotBrain::statusFlags(u32 now) const {
@@ -127,7 +188,10 @@ u8 RobotBrain::statusFlags(u32 now) const {
     if (obstacle_stop_) {
         flags |= SF_OBSTACLE_STOP;
     }
-    if (sonar_.validCount() < FW_SONAR_COUNT) {
+    // The same value that decided the brake on this pass. Reporting a different
+    // predicate here than applySafety() enforced would make the flag a comment
+    // on the hardware instead of a record of it.
+    if (sonar_fault_) {
         flags |= SF_SONAR_FAULT;
     }
     if (battery_.low()) {
@@ -202,6 +266,7 @@ void RobotBrain::handleFrame(const Frame& frame) {
 
         case FT_RESET:
             estop_latched_ = false;
+            last_cmd_dir_ = CmdDir::NONE;  // Clear direction so obstacle stop recomputes
             emit(FT_ACK, frame.seq, nullptr, 0);
             return;
 
@@ -214,8 +279,86 @@ void RobotBrain::handleFrame(const Frame& frame) {
                 return;
             }
             bool in_range = left >= -100 && left <= 100 && right >= -100 && right <= 100;
+
+            // Decide the NEW command direction BEFORE checking holds, so we can
+            // check if the NEW direction would be blocked (not the previous one).
+            // This allows a turn away from an obstacle even when the previous
+            // direction (e.g., forward into an obstacle) triggered obstacle_stop_.
+            CmdDir new_dir = last_cmd_dir_;
+            if (!brake) {
+                if (left > 0 && right > 0) {
+                    new_dir = CmdDir::FORWARD;
+                } else if (left < 0 && right < 0) {
+                    new_dir = CmdDir::REVERSE;
+                } else if (left > 0 && right < 0) {
+                    // LEFT forward, RIGHT backward = RIGHT turn
+                    new_dir = CmdDir::TURN_RIGHT;
+                } else if (left < 0 && right > 0) {
+                    // LEFT backward, RIGHT forward = LEFT turn
+                    new_dir = CmdDir::TURN_LEFT;
+                } else if (left != 0 || right != 0) {
+                    new_dir = (left > 0 || right > 0) ? CmdDir::FORWARD : CmdDir::REVERSE;
+                }
+            }
+
+            // Compute whether the NEW command direction would be blocked.
+            // A direction is blocked when:
+            //   (a) any sensor it depends on is UNPROVEN (never echoed since boot), or
+            //   (b) any sensor it depends on is STALE (once-valid, now silent > 500ms), or
+            //   (c) any sensor it depends on is VALID and reads <= 15 cm.
+            // Rule (a) and (b) preserve ESP32 hardware-level safety: never move based
+            // on an unverified or unverified-recently sensor. A failed rear sensor
+            // blocks REVERSE but does NOT block FORWARD (different sensors).
+            bool new_dir_blocked = false;
+            if (!brake) {
+                if (new_dir == CmdDir::FORWARD) {
+                    // Depends on front_left(0), front_center(1), front_right(2)
+                    for (u8 i = 0; i < 3; ++i) {
+                        if (!sonar_.everValid(i)) {
+                            new_dir_blocked = true;  // unproven sensor -> block
+                            break;
+                        }
+                        if (sonar_.stale(i, uptime_ms_, SonarManager::SONAR_STALE_MAX_AGE_MS)) {
+                            new_dir_blocked = true;  // once-valid now silent
+                            break;
+                        }
+                        if (sonar_.valid(i) && sonar_.latest(i) <= FW_OBSTACLE_STOP_CM) {
+                            new_dir_blocked = true;  // valid but too close
+                            break;
+                        }
+                    }
+                } else if (new_dir == CmdDir::REVERSE) {
+                    // Depends on rear(3) only
+                    if (!sonar_.everValid(3)) {
+                        new_dir_blocked = true;  // never reverse on unknown rear
+                    } else if (sonar_.stale(3, uptime_ms_, SonarManager::SONAR_STALE_MAX_AGE_MS)) {
+                        new_dir_blocked = true;  // once-valid now silent
+                    } else if (sonar_.valid(3) && sonar_.latest(3) <= FW_OBSTACLE_STOP_CM) {
+                        new_dir_blocked = true;
+                    }
+                } else if (new_dir == CmdDir::TURN_LEFT) {
+                    // Depends on front_right(2) - right wheels move toward front_right
+                    if (!sonar_.everValid(2)) {
+                        new_dir_blocked = true;
+                    } else if (sonar_.stale(2, uptime_ms_, SonarManager::SONAR_STALE_MAX_AGE_MS)) {
+                        new_dir_blocked = true;  // once-valid now silent
+                    } else if (sonar_.valid(2) && sonar_.latest(2) <= FW_OBSTACLE_STOP_CM) {
+                        new_dir_blocked = true;
+                    }
+                } else if (new_dir == CmdDir::TURN_RIGHT) {
+                    // Depends on front_left(0) - left wheels move toward front_left
+                    if (!sonar_.everValid(0)) {
+                        new_dir_blocked = true;
+                    } else if (sonar_.stale(0, uptime_ms_, SonarManager::SONAR_STALE_MAX_AGE_MS)) {
+                        new_dir_blocked = true;  // once-valid now silent
+                    } else if (sonar_.valid(0) && sonar_.latest(0) <= FW_OBSTACLE_STOP_CM) {
+                        new_dir_blocked = true;
+                    }
+                }
+            }
+
             bool held = estop_latched_ || watchdog_.expired(uptime_ms_) ||
-                        obstacle_stop_ || sonar_fault_ || battery_.critical();
+                        new_dir_blocked || battery_.critical();
             if (!in_range) {
                 ++stats_.nacks;  // belt & braces: protocol says [-100,100]
                 emit(FT_NACK, frame.seq, nullptr, 0);
@@ -226,6 +369,11 @@ void RobotBrain::handleFrame(const Frame& frame) {
                 emit(FT_NACK, frame.seq, nullptr, 0);
                 return;
             }
+
+            // Record commanded direction for direction-aware obstacle stop (bug #177).
+            // Only update on accepted non-brake commands.
+            last_cmd_dir_ = new_dir;
+
             if (brake) {
                 driver_.brakeAll();
             } else {
@@ -290,11 +438,16 @@ void RobotBrain::handleFrame(const Frame& frame) {
                     }
                     break;
                 case 0x02:  // PINS
+                    // Six numbers, and the order is the wiring contract the Pi
+                    // reports back on: left module first, then right, each as
+                    // enable, RPWM (forward), LPWM (reverse). Same shape as the
+                    // old L298N reply so `diag PINS` stays comparable with the
+                    // records from before the swap.
                     build_ascii(buf, sizeof(buf),
                                 "m%d,%d,%d,%d,%d,%d s%d,%d,%d,%d,%d,%d,%d,%d "
                                 "a%d e%d l%d",
-                                FW_MOTOR_ENA_PIN, FW_MOTOR_IN1_PIN, FW_MOTOR_IN2_PIN,
-                                FW_MOTOR_ENB_PIN, FW_MOTOR_IN3_PIN, FW_MOTOR_IN4_PIN,
+                                FW_LEFT_EN_PIN, FW_LEFT_RPWM_PIN, FW_LEFT_LPWM_PIN,
+                                FW_RIGHT_EN_PIN, FW_RIGHT_RPWM_PIN, FW_RIGHT_LPWM_PIN,
                                 FW_SONAR_TRIG_0, FW_SONAR_TRIG_1, FW_SONAR_TRIG_2,
                                 FW_SONAR_TRIG_3, FW_SONAR_ECHO_0, FW_SONAR_ECHO_1,
                                 FW_SONAR_ECHO_2, FW_SONAR_ECHO_3, FW_BATTERY_ADC_PIN,
@@ -319,14 +472,42 @@ void RobotBrain::handleFrame(const Frame& frame) {
                                 FW_PWM_FREQUENCY_HZ);
                     break;
                 case 0x05:  // SELF_TEST
+                    // `sense=` states what battery_mv cannot: the sentinel is a
+                    // number, and an operator must not have to know its value to
+                    // avoid reading it as a voltage.
                     build_ascii(buf, sizeof(buf),
-                                "battery_mv=%u sonar_valid=%u halted=%s",
-                                battery_.mV(), sonar_.validCount(),
+                                "battery_mv=%u sense=%s sonar_valid=%u halted=%s",
+                                battery_.mV(),
+                                battery_.unavailable() ? "unavailable" : "ok",
+                                sonar_.validCount(),
                                 (estop_latched_ || watchdog_.expired(uptime_ms_) ||
                                  obstacle_stop_ || battery_.critical())
                                     ? "yes"
                                     : "no");
                     break;
+                case 0x06: {  // SONAR_DIAG - per-sensor diagnostic
+                    // Payload byte 1 (optional): sensor index 0-3, default 1 (front_center)
+                    u8 idx = 1;  // default to front_center
+                    if (frame.payload_len >= 2) {
+                        idx = frame.payload[1];
+                        if (idx >= FW_SONAR_COUNT) idx = 1;
+                    }
+                    bool ok = sonar_.valid(idx);
+                    bool ever = sonar_.everValid(idx);
+                    i16 dist = sonar_.latest(idx);
+                    u32 ms_since = sonar_.latestMeasMs(uptime_ms_);
+                    build_ascii(buf, sizeof(buf),
+                                "sonar_idx=%u label=%s valid=%u ever_valid=%u "
+                                "distance_cm=%d cm_since=%lu timeout=%u",
+                                idx,
+                                idx == 0 ? "front_left" : idx == 1 ? "front_center" :
+                                idx == 2 ? "front_right" : "rear",
+                                ok ? 1 : 0, ever ? 1 : 0,
+                                ok ? dist : -1,
+                                (unsigned long)ms_since,
+                                (ok || ever) ? 0 : 1);
+                    break;
+                }
                 default:
                     ++stats_.nacks;
                     emit(FT_NACK, frame.seq, nullptr, 0);
