@@ -1,0 +1,92 @@
+name: CI — Safety, Tests, Lint & Firmware Check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  python-quality-and-safety:
+    name: Python ${{ matrix.python-version }} (Core Tests & Lint)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install package with dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Verify CLI entrypoints (`shresth` & `piebot`)
+        run: |
+          shresth --version
+          shresth --mode dev env
+          shresth --mode dev diagnose
+          piebot --mode dev demo
+
+      - name: Run deterministic SafetyGate, Controller, Firmware & Roaming tests
+        run: |
+          pytest \
+            robot/tests/test_safety_gate.py \
+            robot/tests/test_controller.py \
+            robot/tests/test_controllers.py \
+            robot/tests/test_protocol.py \
+            robot/tests/test_firmware_conformance.py \
+            robot/tests/test_roaming.py \
+            robot/tests/test_estop_recovery.py \
+            robot/tests/test_watchdog.py \
+            robot/tests/test_command_arbiter.py \
+            robot/tests/test_missions_navigation.py \
+            robot/tests/test_modes_config_eventbus.py \
+            robot/tests/test_battery_calibration.py \
+            robot/tests/test_health_monitor.py \
+            -q
+
+      - name: Lint code with Ruff (F/E9 critical errors)
+        run: |
+          ruff check robot/app robot/tests --select E9,F63,F7,F82
+
+  linux-installer-and-cpp-firmware:
+    name: Linux Shell Scripts & ESP32 Host Firmware Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate Linux installer & gh plugin shell scripts
+        run: |
+          bash -n install.sh
+          bash -n uninstall.sh
+          bash -n gh-shresth-ai-robot-car
+          bash -n robot/scripts/setup_pi.sh
+          bash -n robot/scripts/deploy_core.sh
+
+      - name: Compile and execute C++ ESP32 mock HAL unit tests
+        run: |
+          g++ -std=c++17 -O2 \
+            -Irobot/esp32/firmware/robot_car/tests \
+            -Irobot/esp32/firmware/robot_car/src \
+            -Irobot/esp32/firmware/robot_car/config \
+            robot/esp32/firmware/robot_car/tests/host_main.cpp \
+            robot/esp32/firmware/robot_car/tests/host_arduino_hal.cpp \
+            robot/esp32/firmware/robot_car/src/motor.cpp \
+            robot/esp32/firmware/robot_car/src/sonar.cpp \
+            robot/esp32/firmware/robot_car/src/battery.cpp \
+            robot/esp32/firmware/robot_car/src/robot.cpp \
+            -o /tmp/esp32_host_tests
+          /tmp/esp32_host_tests
