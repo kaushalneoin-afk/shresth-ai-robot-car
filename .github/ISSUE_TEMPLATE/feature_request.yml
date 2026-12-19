@@ -1,0 +1,19 @@
+name: Feature Request
+description: Propose a new robotics skill, AI tool, sensor adapter, or CLI enhancement.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Feature Summary
+      description: What problem does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: safety
+    attributes:
+      label: SafetyGate Impact
+      description: Explain how motion commands remain strictly gated through `app.safety.controller` and `app.safety.gate`.
+    validations:
+      required: true

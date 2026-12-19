@@ -1,0 +1,40 @@
+name: Bug Report
+description: Report unexpected behavior in SHRESTH AI runtime, SafetyGate, ESP32 protocol, or Linux CLI.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: Thank you for reporting an issue! Remember **never** to paste passwords, API keys, or raw private LAN credentials.
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Runtime Mode
+      options:
+        - dev (simulated)
+        - simulation
+        - vision-only
+        - hardware-test (Raspberry Pi + ESP32)
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Run `shresth --mode dev demo`
+        2. ...
+    validations:
+      required: true
+  - type: textarea
+    id: env
+    attributes:
+      label: Output of `shresth --mode dev diagnose` / OS info
+      render: bash

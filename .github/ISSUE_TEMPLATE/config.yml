@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Live Demos, Working Videos & Documentation
+    url: https://kaushalpandey.co.in/projects/shresth-ai-robot-car/
+    about: Watch real bench & autonomous driving videos or read architecture documentation.
+  - name: Security & SafetyGate Vulnerability Reports
+    url: https://github.com/kaushalneoin-afk/shresth-ai-robot-car/security/advisories/new
+    about: Report security flaws or motor-safety bypasses privately instead of opening a public issue.
