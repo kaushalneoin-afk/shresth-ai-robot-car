@@ -30,6 +30,7 @@ from app.controllers.interfaces import (
     UltrasonicController,
     VisionController,
 )
+from app.core.command_arbiter import CommandArbiter, CommandPriority
 from app.diagnostics.battery import BatteryHealth, BatterySample
 from app.diagnostics.health_monitor import HealthReport
 from app.hardware.base import BatteryMonitor as BatteryBackend
@@ -40,7 +41,13 @@ from app.navigation.engine import NavigationEngine
 from app.navigation.models import NavResult, Waypoint
 from app.navigation.obstacles import choose_avoid_action
 from app.perception.vision.pipeline import VisionPipeline, build_pipeline
-from app.safety.models import GateDecision, GateState, LinearAngular, SafetyContext
+from app.safety.models import (
+    GateDecision,
+    GateState,
+    LinearAngular,
+    MotorCommand,
+    SafetyContext,
+)
 from app.safety.service import MotorService
 
 logger = logging.getLogger("robot.controllers.sim")
@@ -78,7 +85,7 @@ class SimEsp32Controller(Esp32Controller):
             self._last_heartbeat_ok = False
         return self._last_heartbeat_ok
 
-    def read_battery_mv(self) -> int:
+    def read_battery_mv(self) -> int | None:
         return self.link.read_battery_mv()
 
     def read_sonar(self) -> dict:
@@ -107,31 +114,130 @@ class SimMotorController(MotorController):
         config: RobotConfig,
         service: MotorService,
         context_provider: SafetyContextProvider | None = None,
+        command_arbiter: CommandArbiter | None = None,
     ) -> None:
         self.config = config
         self.service = service
         self._provider = context_provider
         self._last_decision: GateDecision | None = None
+        self.command_arbiter = command_arbiter
+        # Command leases: one token per command source, not one token for the
+        # whole controller. The same controller serves the operator hold, the
+        # patrol stepper and roaming, and a single shared token meant ending
+        # the operator's hold also released a lease it never owned (or kept
+        # one it should have dropped) - so a source that had stopped driving
+        # could still appear to be the authority.
+        self._active_command_ids: dict[str, str] = {}
+
+    def set_command_arbiter(self, arbiter: CommandArbiter | None) -> None:
+        """Set the command arbiter. All subsequent movement commands route
+        through it before reaching the safety gate."""
+        self.command_arbiter = arbiter
+
+    def _arbitrate(
+        self, target: LinearAngular, source: str, priority: CommandPriority,
+    ) -> str | None:
+        """Submit one movement command to the arbiter.
+
+        Returns None when the command may proceed (no arbiter configured, or
+        the arbiter approved it), otherwise the rejection reason. An approved
+        command's lease is remembered under its source so only that source can
+        release it.
+        """
+        if self.command_arbiter is None:
+            return None
+        decision = self.command_arbiter.submit_command(
+            source=source,
+            command_type="move",
+            priority=priority,
+            target=target,
+        )
+        if not decision.approved:
+            return decision.reason
+        self._active_command_ids[source] = decision.command_id
+        return None
+
+    def _refuse(self, reason: str) -> GateDecision:
+        decision = GateDecision(
+            approved=False,
+            command=MotorCommand.stop(source="command_arbiter"),
+            reason=f"command rejected by arbiter: {reason}",
+            state=self.service.gate.state,
+        )
+        self._last_decision = decision
+        return decision
+
+    def complete_active_command(self, source: str | None = None) -> None:
+        """Release the arbiter lease held for `source` - or for every source
+        when None, which is what a full halt means.
+
+        Called when a movement hold ends, an E-stop fires, navigation stops,
+        or any other event that releases motor ownership. After this, a new
+        command source may acquire the arbiter.
+        """
+        if source is None:
+            leases = list(self._active_command_ids.values())
+            self._active_command_ids.clear()
+        else:
+            lease = self._active_command_ids.pop(source, None)
+            leases = [lease] if lease is not None else []
+        if self.command_arbiter is None:
+            return
+        for lease in leases:
+            self.command_arbiter.complete_command(lease)
 
     def start(self) -> None:
         return None
 
     def set_velocity(
-        self, target: LinearAngular, ctx: SafetyContext | None = None
+        self, target: LinearAngular, ctx: SafetyContext | None = None, dt: float = 0.1,
+        *, source: str = "operator", priority: CommandPriority = CommandPriority.MOVE,
     ) -> GateDecision:
         if ctx is None and self._provider is not None:
             ctx = self._provider()
-        decision = self.service.request(target, ctx or SafetyContext(), dt=0.1)
+        ctx = ctx or SafetyContext()
+        # Route through CommandArbiter before reaching the safety gate. The
+        # command lease stays active while the caller's movement hold runs; it
+        # is released by complete_active_command().
+        rejection = self._arbitrate(target, source, priority)
+        if rejection is not None:
+            # Colliding source: do not reach the motor service at all, so a
+            # lower-priority intent can never brake or overwrite the owner.
+            return self._refuse(rejection)
+        decision = self.service.request(target, ctx, dt=dt)
+        self._last_decision = decision
+        return decision
+
+    def request(
+        self, target: LinearAngular, ctx: SafetyContext, dt: float = 0.1,
+        *, source: str = "navigation",
+        priority: CommandPriority = CommandPriority.NAVIGATION,
+    ) -> GateDecision:
+        """Route through CommandArbiter before reaching MotorService."""
+        rejection = self._arbitrate(target, source, priority)
+        if rejection is not None:
+            return self._refuse(rejection)
+        decision = self.service.request(target, ctx, dt=dt)
         self._last_decision = decision
         return decision
 
     def stop(self) -> None:
+        # A halt is unconditional and releases every lease: a stopped robot
+        # has no command authority left to protect.
+        self.complete_active_command()
         self.service.stop()
 
     def emergency_stop(self, source: str, reason: str) -> None:
+        self.complete_active_command()
+        if self.command_arbiter is not None:
+            # Latch the arbiter itself, not just the gate: no movement command
+            # may be accepted again until an operator clears the e-stop.
+            self.command_arbiter.emergency_stop(f"{source}: {reason}")
         self.service.emergency_stop(source, reason)
 
     def clear_estop(self, source: str = "operator") -> bool:
+        if self.command_arbiter is not None:
+            self.command_arbiter.clear_emergency_stop()
         return self.service.clear_estop(source)
 
     def gate_state(self) -> GateState:
@@ -195,6 +301,8 @@ class SimBatteryMonitor(BatteryMonitor):
             self.read_mv(),
             self.config.battery.low_voltage_mv,
             self.config.battery.critical_voltage_mv,
+            plausible_min_mv=self.config.battery.plausible_min_mv,
+            plausible_max_mv=self.config.battery.plausible_max_mv,
         )
         return self._last.health
 
@@ -360,22 +468,54 @@ class SimNavigationController(NavigationController):
         return choose_avoid_action(self.ultrasonic.scan(), self.config.ultrasonic)
 
     def path_clear(self, direction: str) -> bool:
+        """Whether that end is VERIFIED clear. Unknown is not clear.
+
+        This used to answer True when the sonar returned None, because "no
+        reading" felt like "nothing near". It is the one place in the chain that
+        can turn a dead sensor into permission to move, and the ESP32 already
+        holds the motors on that exact reading - so the Pi and the chip disagreed
+        about the same blind channel, and the disagreement was resolved by the Pi
+        planning a move the chip would refuse.
+        """
         cfg = self.config.ultrasonic
         if direction == "front":
             clearance = self.ultrasonic.front_clearance_cm()
-            return clearance is None or clearance >= cfg.front_clearance_cm
+            return clearance is not None and clearance >= cfg.front_clearance_cm
         if direction == "rear":
             clearance = self.ultrasonic.rear_clearance_cm()
-            return clearance is None or clearance >= cfg.rear_clearance_cm
+            return clearance is not None and clearance >= cfg.rear_clearance_cm
         return True  # lateral targets are decided per-scan by avoid_action()
 
     def drive(self, target: LinearAngular, ctx: SafetyContext | None = None) -> GateDecision:
-        return self.motor.set_velocity(target, ctx)
+        return self.motor.set_velocity(
+            target, ctx, source="navigation", priority=CommandPriority.NAVIGATION,
+        )
 
     # -- phase 5 autonomous navigation ------------------------------------- #
 
     def route(self, waypoints: list[Waypoint]) -> None:
         self.engine.load_route(waypoints)
+
+    def has_route(self) -> bool:
+        """A route is loaded and has waypoints left to drive.
+
+        `done` (every waypoint reached) and the LOST/STUCK `reset()` both make
+        this False, which is what lets the runtime stop scanning and command one
+        final halt instead of standing on a finished mission forever.
+        """
+        return bool(self.engine.fsm.waypoints) and not self.engine.fsm.done
+
+    def route_configured(self) -> bool:
+        """Whether every loaded waypoint came from `navigation.patrol_route`.
+
+        Read off the waypoints themselves rather than a flag, so a route that
+        was assembled from the planner's placeholder coordinates - which are
+        SIMULATED and were never measured on a floor - reports False and cannot
+        be stepped, whichever loader put it here.
+        """
+        return bool(self.engine.fsm.waypoints) and all(
+            w.source == "configured" for w in self.engine.fsm.waypoints
+        )
 
     def tick(
         self,
@@ -404,9 +544,12 @@ class SimMissionController(MissionController):
 
     def plan(self, intent: UserIntent) -> MissionPlan:
         # The rule-based parser emits action="mission", target="patrol". Normalize
-        # so callers can hand either form to the planner.
+        # so callers can hand either form to the planner. `params` has to come too:
+        # a search mission carries the word to look for there, and the planner
+        # chooses `object-search` over a blind sweep from it.
         if intent.action == "mission" and intent.target:
-            intent = UserIntent(action=intent.target, text=intent.text)
+            intent = UserIntent(action=intent.target, params=dict(intent.params),
+                                text=intent.text)
         return self.planner.plan(intent)
 
     def record(self, mission_id: str, mission: str, detail: dict | None = None) -> MissionRecord:

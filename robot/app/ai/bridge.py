@@ -12,7 +12,11 @@ Three adapters, all of them one-directional:
 - `RuntimeMissionRequester` -> delegates to the mission planner and the
   navigation controller. It can only *plan and enqueue*; every resulting motion
   still goes through NavigationEngine -> MotorService -> SafetyGate -> ESP32.
-  It never calls a motor directly and never speaks the protocol.
+  It never calls a motor directly and never speaks the protocol. It also answers
+  a patrol status question from state it can actually read (mission log, engine
+  state, motion availability, gate state, one cached detection snapshot) and
+  runs no detector or model on any of those paths: an injected callable is read,
+  and `None` from it means "no context", never "clear".
 - `RuntimeVisionAnalyzer`  -> grabs one frame and asks the local VLM to describe
   it. Frames are passed in memory only; nothing is written to the log.
 
@@ -26,6 +30,7 @@ import base64
 import logging
 import re
 import time
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
 from app.ai.agent import AIAgent, RobotStateView
@@ -210,6 +215,18 @@ class RuntimeMissionRequester:
 
     Lifecycle requests (pause/resume/cancel) mutate mission memory only. They
     cannot produce motion, so they are safe to expose verbatim.
+
+    The three optional callables are read-only facts handed in by the
+    composition root, and they exist so this object can *answer a question*
+    about a mission without being handed anything motor-shaped:
+
+    - `motion_available` -> does this process hold a drive system at all?
+    - `gate_state`       -> the safety gate's own state as a string.
+    - `detections`       -> a CACHED object-detection snapshot (already computed
+      elsewhere). It must never run inference: this object is read from the
+      voice/status path and, one day, from mission code. Detector/model work on
+      that path would put a model's latency inside the control loop, which is
+      the thing AGENTS.md rule 1 keeps out of the motor chain.
     """
 
     def __init__(
@@ -218,11 +235,19 @@ class RuntimeMissionRequester:
         navigation: NavigationController,
         *,
         clock=time.monotonic,
+        engine: Any = None,
+        motion_available: Callable[[], bool] | None = None,
+        gate_state: Callable[[], str] | None = None,
+        detections: Callable[[], Any] | None = None,
     ) -> None:
-        assert_no_motor_path(mission, navigation)
+        assert_no_motor_path(mission, navigation, engine)
         self._mission = mission
         self._navigation = navigation
         self._clock = clock
+        self._engine = engine
+        self._motion_available = motion_available
+        self._gate_state = gate_state
+        self._detections = detections
         self._cancelled: set[str] = set()
 
     # -- lifecycle --------------------------------------------------------- #
@@ -235,6 +260,15 @@ class RuntimeMissionRequester:
         running = [r for r in records if r.status in ("pending", "running")]
         return running[-1].mission_id if running else None
 
+    def _active_record(self) -> Any | None:
+        """The newest mission record still in flight, or None."""
+        try:
+            records = self._mission.records()
+        except Exception:  # noqa: BLE001 - an unreadable log is a fact to say
+            return None
+        running = [r for r in records if r.status in ("pending", "running", "paused")]
+        return running[-1] if running else None
+
     def cancel(self, mission_id: str) -> dict[str, Any]:
         rec = self._mission.memory.mark(mission_id, status="cancelled") \
             if hasattr(self._mission, "memory") else None
@@ -244,6 +278,41 @@ class RuntimeMissionRequester:
             "mission_id": mission_id,
             "status": rec.status if rec is not None else "unknown",
         }
+
+    def stop_patrol(self, mission_id: str | None = None) -> dict[str, Any]:
+        """End the patrol *mission*: closes the record so nothing is left queued.
+
+        "stop patrol" has to mean more than "stop the wheels", or the planner
+        still holds a route and the next tick can start following it again. The
+        wheels are halted by the runtime's STOP command (the deterministic path);
+        this touches mission memory and, when an engine is wired, its own
+        cancel - never a motor controller, never the protocol.
+
+        Refusing here cannot ask for movement: the worst it does is leave the
+        record open, which is exactly the state before the request.
+        """
+        target = mission_id
+        if target is None:
+            record = self._active_record()
+            target = getattr(record, "mission_id", None)
+        if target is None:
+            return {
+                "ok": False,
+                "mission_id": None,
+                "status": "none",
+                "reason": "no patrol mission is recorded",
+            }
+        outcome = self.cancel(target)
+        if self._engine is not None:
+            # The engine owns its own state machine; telling it to cancel is a
+            # halt, and halts are always allowed.
+            try:
+                outcome["engine"] = str(getattr(self._engine.cancel(), "value",
+                                                "cancelled"))
+            except Exception:  # noqa: BLE001 - a stuck engine is reported, not hidden
+                logger.warning("mission engine cancel failed", exc_info=True)
+                outcome["engine"] = "cancel failed"
+        return outcome
 
     def pause(self, mission_id: str) -> dict[str, Any]:
         rec = self._mark(mission_id, "paused")
@@ -261,6 +330,156 @@ class RuntimeMissionRequester:
         if memory is None:
             return None
         return memory.mark(mission_id, status=status)
+
+    # -- reading ------------------------------------------------------------ #
+
+    def _read(self, reader: Callable[[], Any] | None, what: str) -> Any:
+        """Run one injected read-only callable; a failed read is `None`.
+
+        `None` means "this process does not know", and callers must say exactly
+        that. It is never a default of "fine", "clear" or "armed": a status read
+        that turned its own failure into a reassuring value is how a robot ends
+        up reporting a fault it never measured (AGENTS.md rule 2).
+        """
+        if reader is None:
+            return None
+        try:
+            return reader()
+        except Exception:  # noqa: BLE001 - a status answer is never worth a crash
+            logger.warning("mission status read of %s failed", what, exc_info=True)
+            return None
+
+    def _detection_context(self) -> dict[str, Any] | None:
+        """The cached object-detection snapshot, as context and nothing more.
+
+        Three properties, all deliberate:
+
+        * it reads a snapshot that somebody else already computed. Nothing here
+          calls a detector, a tier or a model, because a model in the mission
+          path would put inference latency inside the control loop;
+        * `None` means "no visual context". It is never "no obstacles" - the
+          safety gate refuses an UNKNOWN clearance
+          (`app/safety/gate.py.SafetyGate.filter`) and the nav decider treats
+          unknown/stale as blocked, so an absent snapshot must not read as an
+          all-clear here either;
+        * detections are context only. They never veto movement and they never
+          authorise it: what the robot can plan is decided by the planner, and
+          what it may execute is decided by the safety gate and the ESP32.
+        """
+        if self._detections is None:
+            return None
+        snapshot = self._read(self._detections, "detections")
+        if snapshot is None:
+            return None
+        if isinstance(snapshot, Mapping):
+            items = snapshot.get("detections") or snapshot.get("objects") or []
+            simulated = bool(snapshot.get("simulated"))
+            stale = bool(snapshot.get("stale"))
+            frame_age_ms = int(snapshot.get("frame_age_ms") or 0)
+            reason = str(snapshot.get("reason") or "")
+        else:
+            items = list(snapshot)
+            simulated = False
+            stale = False
+            frame_age_ms = 0
+            reason = ""
+        labels = [str(getattr(item, "label", item)) for item in items] \
+            if isinstance(items, (list, tuple)) else []
+        return {
+            # A stale snapshot is not visual context for a route: the bench moved.
+            # It is reported as its own case rather than folded into "no snapshot",
+            # because "I looked recently and it is too old to speak as now" is a
+            # different fact from "I have never looked".
+            "known": not stale,
+            "stale": stale,
+            "frame_age_ms": frame_age_ms,
+            "reason": reason,
+            "count": len(labels),
+            "labels": labels[:8],
+            "simulated": simulated,
+            "source": "cached snapshot",
+            "note": ("context only; never vetoes and never authorises movement; "
+                     "not a substitute for a clearance reading"),
+        }
+
+    def patrol_status(self) -> dict[str, Any]:
+        """Everything this process actually knows about a patrol. Reads only.
+
+        No plan is produced, no route is loaded, no velocity is computed and no
+        model is called: this reads the mission record log, the engine's own
+        state when one is wired, two injected flags and one cached snapshot.
+        `SpokenAnswerer` turns it into a sentence, so what an operator hears is
+        limited to what is listed here.
+
+        A patrol is never reported as moving when it cannot be: `moving` is True
+        only when a record says the mission is running AND this build has a
+        drive system AND the safety gate says it is armed. Anything short of
+        that is reported as not moving, with the reason.
+        """
+        readable = True
+        try:
+            records = list(self._mission.records())
+        except Exception:  # noqa: BLE001 - an unreadable log is a fact, not a fault
+            logger.debug("mission records unreadable for status", exc_info=True)
+            readable = False
+            records = []
+        in_flight = [r for r in records
+                     if getattr(r, "status", "") in ("pending", "running", "paused")]
+        record = in_flight[-1] if in_flight else None
+        state = getattr(record, "status", None)
+        if state is None:
+            # "unknown" only when the log could not be read; an empty readable log
+            # genuinely means nothing is recorded.
+            state = "none" if readable else "unknown"
+        detail = getattr(record, "detail", None)
+        detail = detail if isinstance(detail, Mapping) else {}
+
+        engine_state: str | None = None
+        if self._engine is not None:
+            try:
+                _definition, current = self._engine.get_current()
+                engine_state = str(getattr(current, "value", current))
+            except Exception:  # noqa: BLE001
+                logger.debug("mission engine state unavailable", exc_info=True)
+
+        motion_available = self._read(self._motion_available, "motion_available")
+        gate = self._read(self._gate_state, "gate_state")
+        armed = str(gate or "").lower() == "armed"
+        running = str(state) == "running"
+        refusal = ""
+        if motion_available is False:
+            # Not a gate and not a bench check: this mode never wired a
+            # controller, so the reason is stated as the absence it is. These
+            # clauses are spoken as "it cannot move, because <clause>", so they
+            # carry no subject of their own.
+            refusal = "this build has no drive system"
+        elif running and not armed:
+            refusal = f"the safety gate is {gate}"
+        # The record's own word, which is NOT a claim about the wheels: a chassis
+        # that cannot move can still hold a `running` record. `moving` below is
+        # the only field that may be spoken as movement.
+        record_says_moving = running
+        moving = bool(running and motion_available is True and armed)
+        return {
+            "mission": getattr(record, "mission", "patrol") if record else None,
+            "mission_id": getattr(record, "mission_id", None),
+            "state": str(state),
+            "record_says_moving": record_says_moving,
+            "moving": moving,
+            "retries": getattr(record, "retries", None) if record else None,
+            # What the record holds about the route, read from the plan the
+            # planner wrote - never recomputed and never a promise about where
+            # the robot is. Coordinates are SIMULATED placeholders
+            # (`app/missions/planner.WAYPOINT_COORDS`), so only labels are given.
+            "waypoints": [str(label) for label in (detail.get("route") or [])],
+            "engine_state": engine_state,
+            "readable": readable,
+            "motion_available": motion_available,
+            "gate_state": gate,
+            "armed": armed,
+            "refusal": refusal,
+            "detections": self._detection_context(),
+        }
 
     # -- planning ---------------------------------------------------------- #
 
@@ -287,13 +506,27 @@ class RuntimeMissionRequester:
         except ValueError as exc:
             return {"ok": False, "reason": f"planner refused: {exc}"}
 
-        route = resolve_route(plan)
+        route = plan.route or resolve_route(plan)
         if not route:
             return {"ok": False, "reason": f"mission {mission!r} produced no waypoints"}
 
         mission_id = f"{mission}-{int(self._clock() * 1000)}"
+        # Context, from the cached snapshot only. No detector and no model is
+        # called on this path: a mission request arrives from the AI worker while
+        # the control loop is mid-heartbeat, and inference here would either
+        # block that loop or hand it a value the safety gate did not measure.
+        # The stored snapshot can never veto or authorise the route either - the
+        # gate and the ESP32 own that decision.
         record = self._mission.record(
-            mission_id, mission, {"params": params, "route": [w.label for w in route]}
+            mission_id, mission,
+            {
+                "params": params,
+                "route": [w.label for w in route],
+                "detections": self._detection_context(),
+                "waypoint_source": (plan.route_source
+                                    or "SIMULATED placeholder coordinates "
+                                       "(app/missions/planner.WAYPOINT_COORDS)"),
+            },
         )
         # Loading the route is what actually arms navigation; the engine then
         # drives it one tick at a time through the safety gate.
@@ -387,6 +620,22 @@ class RuntimeVisionAnalyzer:
             self._fast = FastVision(self._grab, config=vision_config,
                                     deadline_s=float(getattr(
                                         vision_config, "fast_tier_deadline_s", 2.5)))
+        self._finger_feed = False
+        self._feed_fingers()
+
+    def _feed_fingers(self) -> None:
+        """Hand the finger tier the frames it has to remember to answer at all.
+
+        A motion silhouette is a difference against a memory of the empty scene, so
+        something must feed that memory between questions. This registers the tier
+        on the capture loop that already runs - it pays for no extra capture - and
+        retries on every question because the stream only exists after the first
+        grab, which may be long after this object was built.
+        """
+        if self._fast is None or self._finger_feed:
+            return
+        self._finger_feed = bool(
+            self._fast.attach_stream(getattr(self._camera, "stream", None)))
 
     def describe_fast(self, asked: str) -> dict | None:
         """Answer a bounded visual question without a model, or return None.
@@ -398,8 +647,62 @@ class RuntimeVisionAnalyzer:
         """
         if self._fast is None:
             return None
+        self._feed_fingers()
         answer = self._fast.answer(asked)
         return answer.as_dict() if answer is not None else None
+
+    def describe_scene(self, question: str) -> dict[str, Any] | None:
+        """Answer "what do you see?" from the bounded tiers, without a model.
+
+        None means there is no way to look at all (no tiers wired, or the stream
+        has no frame). The answer is a list of recognitions and says so itself;
+        it is not scene understanding, and no box or obstacle is claimed that
+        the composition did not measure.
+        """
+        if self._fast is None:
+            return None
+        self._feed_fingers()
+        answer = self._fast.answer_scene(question)
+        if answer is None or not answer.available:
+            return None
+        return {
+            "tier": answer.tier,
+            "answer": answer.text,
+            "confident": answer.confident,
+            "available": True,
+            "people_visible": int(answer.detail.get("people") or 0),
+            "people_boxes": [],
+            "obstacles": None,
+            "camera": answer.role,
+            "simulated": answer.simulated,
+            "elapsed_ms": answer.elapsed_ms,
+            "recognised_only": True,
+            "detail": answer.detail,
+            "note": ("deterministic fast-tier composition of one frame; no vision "
+                     "language model was used. This lists what the detectors "
+                     "recognised - it is not a description of the scene"
+                     + (" - SIMULATED frame" if answer.simulated else "")),
+        }
+
+    def scene_snapshot(self) -> dict[str, Any] | None:
+        """The last structured look, for the mission path. Runs no inference.
+
+        Object awareness is built the first time a question makes one, so before
+        anybody has asked what is in view this is `None`: the honest reading is
+        "there is no visual context", which the safety gate already treats as an
+        unknown clearance rather than an all-clear. Nothing here can be read as
+        permission to move.
+        """
+        if self._fast is None:
+            return None
+        reader = getattr(self._fast, "awareness_snapshot", None)
+        if reader is None:
+            return None
+        try:
+            return reader()
+        except Exception as exc:  # noqa: BLE001 - a status read is never a crash
+            logger.warning("cached scene snapshot failed: %s", exc)
+            return None
 
     def detector_status(self) -> dict[str, Any]:
         """Fast-tier detector facts for the status screen. Loads nothing."""
@@ -497,9 +800,17 @@ class RuntimeVisionAnalyzer:
 
     def describe(self, question: str, *, max_tokens: int = 200) -> dict[str, Any]:
         if not self._vlm_enabled:
+            # Switching the model off must not switch *looking* off. The tiers
+            # are a separate capability and the operator left them on, so an
+            # open-ended question gets their composition - labelled as one, so
+            # nobody hears a list of recognitions as a description of the room.
+            composed = self.describe_scene(question)
+            if composed is not None:
+                return composed
             raise LookupError(
-                "the vision model is switched off (llm.vision_enabled is false), "
-                "so only the deterministic fast tiers can answer"
+                "the vision model is switched off (llm.vision_enabled is false) "
+                "and the deterministic fast tiers are unavailable, so nothing "
+                "can look right now"
             )
         # Both eyes are wired; a question picks which one answers. Pointing at the
         # floor goes to the ground camera, anything else - a face, a hand held up
@@ -755,6 +1066,39 @@ def build_web_search(timeout_s: float = 8.0, max_results: int = 3):
     return _search
 
 
+def build_mission_requester(registry: Any, *, engine: Any = None,
+                            detections: Callable[[], Any] | None = None,
+                            motion_available: Callable[[], bool] | None = None,
+                            ) -> RuntimeMissionRequester:
+    """One recipe for the requester, shared by the agent and by the status path.
+
+    `RobotRuntime` needs the same object to answer "what is your patrol status"
+    as the agent needs to order a patrol, because two opinions about one mission
+    log is how a robot ends up saying it is patrolling while its own planner says
+    it never was.
+
+    The injected callables return a flag, a string and a cached snapshot - never
+    a controller, a gate or a link. Nothing motor-shaped crosses into the AI
+    layer (AGENTS.md rule 1), and nothing here reaches for a detector: this
+    process has no cached object-detection snapshot to hand yet, so `detections`
+    stays `None` unless a caller supplies one, and a status answer then says it
+    has no visual context rather than that the way is clear.
+
+    `motion_available` defaults to the registry's own flag; a caller holding the
+    hardware bundle passes its own, which is the authority for this process.
+    """
+    motors = getattr(registry, "motors", None)
+    return RuntimeMissionRequester(
+        registry.mission,
+        registry.navigation,
+        engine=engine,
+        motion_available=motion_available
+        or (lambda: bool(getattr(registry, "motion_available", True))),
+        gate_state=(lambda: str(motors.gate_state().value)) if motors is not None else None,
+        detections=detections,
+    )
+
+
 def build_agent_for_runtime(
     runtime: Any,
     *,
@@ -813,9 +1157,7 @@ def build_agent_for_runtime(
     agent = AIAgent(
         config=config,
         state_provider=RuntimeStateProvider(runtime),
-        mission_requester=RuntimeMissionRequester(
-            registry.mission, registry.navigation
-        ),
+        mission_requester=build_mission_requester(registry),
         log=log or ConversationLog(state_dir / "logs" / "conversation.jsonl"),
         vision_analyzer=vision_analyzer,
         search_fn=web_search,
@@ -832,5 +1174,6 @@ __all__ = [
     "RuntimeVisionAnalyzer",
     "assert_no_motor_path",
     "build_agent_for_runtime",
+    "build_mission_requester",
     "build_web_search",
 ]

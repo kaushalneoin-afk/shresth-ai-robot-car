@@ -55,6 +55,11 @@ def _real_ready_facts() -> PreflightFacts:
         gate_state="ARMED",
         estop_latched=False,
         watchdog_armed=True,
+        # Both autonomy switches read, and read as off - the state this robot is
+        # actually in. Unread (None) would score UNKNOWN and drag the banner.
+        navigation_enabled=False,
+        route_loaded=False,
+        route_configured=False,
     )
 
 
@@ -172,9 +177,12 @@ class TestSimulatedLabelling:
 class TestSafetyAndAiVerdicts:
     def test_real_all_green_facts_pass_every_component(self) -> None:
         results = evaluate(_real_ready_facts())
+        # Drive reads DISABLED, not OK: autonomy is a switch the operator owns,
+        # and a robot with every real subsystem healthy but autonomy off has
+        # nothing wrong with it. Same rule as the AI row below.
         assert {name: r.status for name, r in results.items()} == {
-            "ESP32": OK, "Sensors": OK, "Cameras": OK, "Vision": OK, "Audio": OK,
-            "AI System": OK, "Safety": OK,
+            "ESP32": OK, "Sensors": OK, "Drive": DISABLED, "Cameras": OK,
+            "Vision": OK, "Audio": OK, "AI System": OK, "Safety": OK,
         }
 
     def test_unloaded_detector_is_unknown_not_ok(self) -> None:

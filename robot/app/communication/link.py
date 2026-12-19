@@ -17,6 +17,8 @@ import time
 from abc import ABC, abstractmethod
 
 from app.communication.protocol import (
+    BATTERY_UNAVAILABLE_MV,
+    MAX_PAYLOAD,
     DiagCommand,
     Frame,
     FrameType,
@@ -43,6 +45,22 @@ logger = logging.getLogger("robot.communication")
 
 class LinkError(ConnectionError):
     """Link-level failure (unplugged, timeout, malformed stream)."""
+
+
+class NackError(LinkError):
+    """The ESP32 received the frame and REFUSED it.
+
+    Deliberately a distinct type from a link failure: a NACK means the wire is
+    healthy and a safety hold on the chip is active, so the correct response is
+    a logged refusal that says which hold, not a comm-loss e-stop. Only the
+    MOTOR frame is ever NACKed for a hold, so this is the one rejection an
+    operator needs explained.
+    """
+
+    def __init__(self, message: str = "ESP32 NACK (command rejected)",
+                 rejected_type: FrameType | None = None) -> None:
+        super().__init__(message)
+        self.rejected_type = rejected_type
 
 
 class LinkBase(ABC):
@@ -236,11 +254,13 @@ class SimulatedEsp32(LinkBase):
     """
 
     name = "simulated-esp32"
-    fw_version = "sim-2.1.0"
+    # Must track `FW_VERSION_*` in esp32/firmware/robot_car/src/robot.h; a test
+    # in tests/test_firmware_conformance.py fails if the two drift apart.
+    fw_version = "sim-2.4.0"
 
     def __init__(
         self,
-        battery_mv: int = 7_800,
+        battery_mv: int | None = 11_800,
         ultrasonic_cm: dict[str, float] | None = None,
         seed_seq: int = 0,
     ) -> None:
@@ -292,10 +312,14 @@ class SimulatedEsp32(LinkBase):
             flags |= StatusFlags.ESTOP_LATCHED
         if self.watchdog_stall:
             flags |= StatusFlags.WATCHDOG_STOP
-        if self.battery_mv < 6_200:
-            flags |= StatusFlags.BATTERY_CRITICAL
-        elif self.battery_mv < 6_600:
-            flags |= StatusFlags.BATTERY_LOW
+        # None models the firmware's `BATTERY_UNAVAILABLE_MV` answer: a chip that
+        # cannot read the pack asserts nothing about it, so it sets no battery
+        # flag and the motion hold that goes with one.
+        if self.battery_mv is not None:
+            if self.battery_mv < 6_200:
+                flags |= StatusFlags.BATTERY_CRITICAL
+            elif self.battery_mv < 6_600:
+                flags |= StatusFlags.BATTERY_LOW
         return flags.value
 
     def _reply(self, frame_type: FrameType, payload: bytes = b"") -> None:
@@ -303,13 +327,20 @@ class SimulatedEsp32(LinkBase):
         self._to_host.append(encode_message(frame_type, payload, seq=self._seq))
 
     def _diag(self, sub: int) -> str:
+        # SELF_TEST carries the sentinel rather than an empty field, because the
+        # firmware does: the operator sees the same word for the same cause.
+        measured = self.battery_mv is not None
+        battery_field = self.battery_mv if measured else BATTERY_UNAVAILABLE_MV
+        valid_beams = sum(1 for v in self.ultrasonic_cm.values() if v is not None)
         lines = {
             DiagCommand.INFO: (
                 f"piebot-esp32 {self.fw_version}; uptime_ms={self._uptime_ms}"
             ),
             DiagCommand.PINS: (
-                # identical keyword layout to the firmware diag PINS reply
-                "m12,13,14,8,10,11 s4,16,18,21,6,17,5,7 a9 e1 l2"
+                # identical keyword layout to the firmware diag PINS reply:
+                # six motor numbers, left module then right, each as
+                # enable, RPWM (forward), LPWM (reverse).
+                "m12,13,14,15,10,11 s4,16,18,21,6,17,5,7 a9 e1 l2"
             ),
             DiagCommand.STATS: (
                 f"frx={self._stats['frames_rx']} ce={self._stats['crc_errors']} "
@@ -317,11 +348,23 @@ class SimulatedEsp32(LinkBase):
             ),
             DiagCommand.WATCHDOG_CFG: "hb_to=2000ms obs=15cm bav=6200/6600 pwm=1000",
             DiagCommand.SELF_TEST: (
-                f"battery_mv={self.battery_mv} sonar_valid={len(self.ultrasonic_cm)} "
+                # identical keyword layout to the firmware SELF_TEST reply
+                f"battery_mv={battery_field} "
+                f"sense={'ok' if measured else 'unavailable'} "
+                f"sonar_valid={valid_beams} "
                 f"halted={'yes' if self.estop_latched or self.watchdog_stall else 'no'}"
             ),
+            DiagCommand.SONAR_DIAG: (
+                f"sonar_idx=1 label=front_center valid=1 ever_valid=1 "
+                f"distance_cm={int(self.ultrasonic_cm.get('front_center') or 0)} "
+                f"cm_since=0 timeout=0"
+            ),
         }
-        return lines.get(DiagCommand(sub), "unknown diag")
+        text = lines.get(DiagCommand(sub), "unknown diag")
+        # emitDiag() on the firmware clamps every reply to MAX_PAYLOAD - 1
+        # bytes before it goes on the wire, so the simulator must produce what
+        # the device actually sends, not a frame the encoder would refuse.
+        return text[: MAX_PAYLOAD - 1]
 
     def _handle(self, frame: Frame) -> None:
         self._stats["frames_rx"] += 1
@@ -372,10 +415,16 @@ class SimulatedEsp32(LinkBase):
             raise
 
 
-def voltage_to_payload(voltage_mv: int) -> bytes:
+def voltage_to_payload(voltage_mv: int | None) -> bytes:
+    """Encode the firmware's BATTERY_RESP, sentinel included.
+
+    None means "the ADC has no plausible sample", which the chip states with
+    `BATTERY_UNAVAILABLE_MV`, not with 0.
+    """
     import struct
 
-    return struct.pack("<H", voltage_mv)
+    sentinel = BATTERY_UNAVAILABLE_MV if voltage_mv is None else voltage_mv
+    return struct.pack("<H", sentinel)
 
 
 def sonars_to_payload(distances: dict[str, float | None]) -> bytes:
@@ -404,10 +453,24 @@ class Esp32LinkClient:
     reader, never as a clean error.
     """
 
-    def __init__(self, link: LinkBase, default_timeout_s: float = 0.5, retries: int = 1) -> None:
+    def __init__(
+        self,
+        link: LinkBase,
+        default_timeout_s: float = 0.5,
+        retries: int = 1,
+        left_reversed: bool = False,
+        right_reversed: bool = False,
+    ) -> None:
         self.link = link
         self.default_timeout_s = default_timeout_s
         self.retries = retries
+        # Hardware truth (configs/hardware.yaml -> motor_driver.*_reversed): a side whose
+        # motors sit at the opposite OUT polarity needs the opposite duty sign to
+        # travel the same chassis direction. Applied here, at the one place a
+        # MotorCommand becomes a frame, so the planner, controller and SafetyGate
+        # never see anything but chassis semantics.
+        self._invert = {"left": left_reversed, "right": right_reversed}
+        self.last_wire_motor: tuple[int, int, bool] | None = None
         self._tx_seq = 0
         self._tx_lock = threading.Lock()
 
@@ -438,10 +501,16 @@ class Esp32LinkClient:
             while True:
                 try:
                     resp = decode_frame(self.link.read_frame(self.default_timeout_s))
-                    if resp.frame_type in (FrameType.NACK,):
-                        raise LinkError("ESP32 NACK (command rejected)")
+                    if resp.frame_type is FrameType.NACK:
+                        raise NackError("ESP32 NACK (command rejected)",
+                                        rejected_type=frame_type)
                     if resp.frame_type is expect:
                         return resp
+                except NackError:
+                    # A refusal is an answer. Re-transmitting a frame the chip
+                    # already said no to is how a retry loop turns one rejected
+                    # motion command into several.
+                    raise
                 except (LinkError, ProtocolError):
                     attempt += 1
                     if attempt >= self.retries:
@@ -459,7 +528,13 @@ class Esp32LinkClient:
         self._transact(FrameType.HEARTBEAT, expect=FrameType.ACK)
 
     def send_motor(self, left_duty: int, right_duty: int, brake: bool = False) -> None:
-        frame = build_motor(left_duty, right_duty, brake)
+        wire_left = -left_duty if self._invert["left"] else left_duty
+        wire_right = -right_duty if self._invert["right"] else right_duty
+        # Recorded before the exchange so a NACK still shows what was emitted;
+        # a bench instrument must be able to tell the chassis duty it asked for
+        # apart from the electrical duty the wire carried.
+        self.last_wire_motor = (wire_left, wire_right, brake)
+        frame = build_motor(wire_left, wire_right, brake)
         self._transact(FrameType.MOTOR, frame, expect=FrameType.ACK)
 
     def request_estop(self) -> None:
@@ -469,7 +544,8 @@ class Esp32LinkClient:
         """Clear a latched e-stop on the ESP32 (RESET frame, ACK expected)."""
         self._transact(FrameType.RESET, expect=FrameType.ACK)
 
-    def read_battery_mv(self) -> int:
+    def read_battery_mv(self) -> int | None:
+        """Pack voltage in mV, or None when the chip reports it unmeasurable."""
         frame = build_battery_poll()
         resp = self._transact(FrameType.BATTERY_POLL, frame, expect=FrameType.BATTERY_RESP)
         return parse_battery(resp.payload)

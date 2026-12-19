@@ -28,7 +28,7 @@ def main():
         ("T19", "Battery monitoring", "Voltage reading"),
         ("T20", "ESP32 heartbeat failure", "System detects loss"),
         ("T21", "Obstacle emergency stop", "Stops on obstacle"),
-        ("T22", "Dashboard emergency stop", "E-stop from dashboard works"),
+        ("T22", "Kiosk touchscreen emergency stop", "E-stop from the one UI halts the motors"),
         ("T23", "AI command safety gate", "AI commands gated by safety"),
         ("T24", "Manual driving", "Manual control works"),
         ("T25", "Slow autonomous movement", "Safe autonomous motion"),

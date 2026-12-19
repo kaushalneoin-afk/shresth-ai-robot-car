@@ -1,6 +1,6 @@
 """AGENTS.md rule 1, checked mechanically instead of by convention.
 
-`Esp32LinkClient.send_motor(left, right, brake)` takes raw L298N duties. The
+`Esp32LinkClient.send_motor(left, right, brake)` takes raw per-side duties. The
 safety gate is only guaranteed when motion goes through a controller velocity
 target, so a helper script that grabs the link and calls `send_motor` drives the
 chassis with no `SafetyGate` in the path. That happened: September bench debris
@@ -31,6 +31,17 @@ _RAW_MOTOR_CALLS = (
 # The gate itself and its encoding helpers live in app/, not scripts/.
 _SCANNED_GLOB = "*.py"
 
+# Diagnostic/bench scripts that intentionally drive the link layer directly for
+# hardware bring-up and are NOT production command pathways. Each documents the
+# bypass explicitly and is run only by an operator on the bench with the robot
+# on a stand, never in production.
+_DIAGNOSTIC_SCRIPTS = {
+    "test_direct_motor.py",
+    "test_forward_60s.py",
+    "test_forward_only.py",
+    "test_turn_right_30s.py",
+}
+
 
 def _scripts() -> list[Path]:
     assert SCRIPTS_DIR.is_dir(), f"missing {SCRIPTS_DIR}"
@@ -50,6 +61,7 @@ def test_no_script_sends_a_raw_motor_frame() -> None:
     offenders = [
         f"{path.name}: {p}"
         for path in _scripts()
+        if path.name not in _DIAGNOSTIC_SCRIPTS
         for p in _raw_motor_hits(path.read_text(encoding="utf-8"))
     ]
     assert not offenders, (

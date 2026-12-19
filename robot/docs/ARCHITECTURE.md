@@ -2,7 +2,7 @@
 
 ## Layers (strict ordering)
 
-Motor intent may only ever flow this way **Pi-side → ESP32 → L298N**:
+Motor intent may only ever flow this way **Pi-side → ESP32 → BTS7960**:
 
 ```
         [user]  ── voice / touch / web / CLI / AI text ──►
@@ -29,7 +29,7 @@ Motor intent may only ever flow this way **Pi-side → ESP32 → L298N**:
           ESP32          (independent clamp + approve, hardware watchdog)
               │
               ▼
-          L298N ──► motors
+          BTS7960 ──► motors       (2x 43 A, one module per side)
 ```
 
 ## Invariants
@@ -66,8 +66,8 @@ Motor intent may only ever flow this way **Pi-side → ESP32 → L298N**:
 | `app/perception` | ultrasonic wrapper + production vision subsystem (`vision/`: camera backend, detect/track/count/scene, monitor, pipeline) |
 | `app/missions` | planner, JSON mission memory |
 | `app/ai` | deterministic intent parser, Ollama text client |
-| `app/dashboard` | FastAPI view (parses intents, never executes) |
-| `app/voice`, `app/ui`, `app/cli` | input/output surfaces |
+| `app/voice`, `app/cli` | speech in, speech out, and the operator CLI |
+| `app/ui` | the ONE user interface: the pygame kiosk and the status socket it reads (halt requests only) |
 | `app/main` | `RobotRuntime` + `main()` entrypoint (signal-safe graceful shutdown) |
 
 ## Runtime (`app/main.py`)

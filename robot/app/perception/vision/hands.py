@@ -1,12 +1,22 @@
 """Hand and finger counting without a hand-landmark model.
 
-MediaPipe is not installable on this board (its wheels stop at CPython 3.12 and
-this Pi runs 3.13), and the vision language model needs minutes to answer a
-finger question. So the fast path is classical geometry in plain numpy: a skin
-mask, the widest skin row as the palm line, and how many separate protrusions
-rise above it.
+This board has no landmark model: the deployed fast path is classical geometry in
+plain numpy - a skin mask, the widest skin row as the palm line, and how many
+separate protrusions rise above it. (Measured 2026-10-16, on this board, in an
+isolated directory: MediaPipe 1.1.1 and 1.0.0 both install and import on this Pi's
+CPython 3.13, and both then kill the interpreter the moment a landmarker session is
+built - `FATAL ERROR: This binary was compiled with aes enabled, but this feature is
+not available on this processor`. This BCM2711 Cortex-A72 reports
+`fp asimd evtstrm crc32 cpuid`, with no `aes`, and piwheels has no MediaPipe build
+at all. So it is a platform block, not a packaging choice, and the silhouette path
+is what this hardware can actually run. See `scripts/vision_hands_probe.py`.)
 
 The honest limits, stated here so no caller forgets them:
+- On the CSI eye the skin mask is not merely imperfect, it is empty: the hand is
+  cooler in chroma than the bench it is held over, so no YCrCb skin band contains
+  both. `motion.py` is the segmentation that measurably works there, and
+  `MotionFingerCounter` is the counter that uses it. Everything below this line
+  about skin is what the colour path does, which is not what the tier should do.
 - It counts vertical protrusions above the palm, so a thumb held against the
   palm is usually not counted, and a hand rotated sideways reads low.
 - Poor light, motion blur, occlusion, or a hand partly out of frame produce
@@ -55,6 +65,11 @@ class HandRead:
         if self.fingers is None:
             if self.reason == "no-hand":
                 return "I cannot see a hand."
+            if self.reason == "no-background":
+                # Not a failure to see: there is nothing to compare this frame to
+                # yet. Saying "I cannot see a hand" here would be a claim about
+                # the bench, and it would be untrue.
+                return "I have not seen this place empty enough to compare against."
             return "I cannot get a reliable finger count from that."
         return f"I see {self.fingers} fingers."
 
@@ -176,21 +191,30 @@ class FingerCounter:
     def reset(self) -> None:
         self._history.clear()
 
+    def mask(self, array):
+        """The silhouette this frame reduces to, at counting resolution.
+
+        A silhouette does not need 640x480: at 320x240 the mask costs a quarter
+        of the time (measured 98 ms -> 26 ms on the Pi) and fingers stay wide
+        enough to separate.
+        """
+        from app.perception.vision.preprocess import downsample
+
+        return skin_mask(downsample(array, self.max_side))
+
+    def count(self, array, *, simulated: bool = False) -> tuple[int | None, str]:
+        """One frame's verdict from one geometry. Overridden to change geometry."""
+        return raw_finger_count(
+            self.mask(array),
+            min_area_fraction=self.min_area_fraction,
+            min_support_rows=self.min_support_rows,
+        )
+
     def observe(self, array, *, simulated: bool = False) -> HandRead:
         if array is None or getattr(array, "size", 0) == 0:
             self._history.append((None, "no-frame"))
             return self.reading(simulated=simulated)
-        from app.perception.vision.preprocess import downsample
-
-        # A silhouette does not need 640x480: at 320x240 the mask costs a quarter
-        # of the time (measured 98 ms -> 26 ms on the Pi) and fingers stay wide
-        # enough to separate.
-        count, reason = raw_finger_count(
-            skin_mask(downsample(array, self.max_side)),
-            min_area_fraction=self.min_area_fraction,
-            min_support_rows=self.min_support_rows,
-        )
-        self._history.append((count, reason))
+        self._history.append(self.count(array, simulated=simulated))
         return self.reading(simulated=simulated)
 
     def reading(self, *, simulated: bool = False) -> HandRead:
@@ -214,9 +238,77 @@ class FingerCounter:
                         simulated, frames=seen)
 
 
+class DefectFingerCounter(FingerCounter):
+    """The same frame agreement, fed by convexity defects instead of row runs.
+
+    Only `count()` changes, so a bench can run both counters over identical
+    frames and attribute any difference to the geometry rather than to the
+    smoothing. `evidence` holds the last frame's numbers - solidity, radius,
+    accepted valleys and the tips between them - because a count without its
+    reason is the thing this project keeps getting told not to publish.
+
+    Measured 2026-10-19 against 218 real frames of a hand at the CSI eye: 105
+    spoken counts of which 101 were right, and silence on all 73 handless frames,
+    where the shipped row profile says "two" for any hand whatever the number of
+    fingers. That is the comparison that was missing; see `defects.py` for what it
+    decided. It still does not own the tier on its own, because the silhouette it
+    is handed matters more than the geometry: see `MotionFingerCounter`.
+    """
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.evidence = None
+
+    def count(self, array, *, simulated: bool = False) -> tuple[int | None, str]:
+        from app.perception.vision.defects import count_fingers
+
+        self.evidence = count_fingers(self.mask(array))
+        return self.evidence.fingers, self.evidence.reason
+
+
+class MotionFingerCounter(DefectFingerCounter):
+    """Defect geometry over a silhouette cut from the scene's own past.
+
+    One input changes: the mask comes from `motion.MotionSegmenter` rather than
+    from a colour rule, which is the only difference that has ever made this
+    hardware see a hand at all (see `motion.py` for why every chroma rule
+    failed). The segmenter has to be fed continuously, so this counter is only as
+    good as the frames the stream has been giving it: before the eye has seen the
+    scene empty it answers `None` with "no-background", which the tier must speak
+    as "I have not seen this bench empty enough to tell" and never as "I cannot
+    see a hand".
+    """
+
+    def __init__(self, segmenter=None, **kwargs) -> None:
+        super().__init__(**kwargs)
+        if segmenter is None:
+            from app.perception.vision.motion import MotionSegmenter
+
+            segmenter = MotionSegmenter(max_side=self.max_side)
+        self.segmenter = segmenter
+
+    def count(self, array, *, simulated: bool = False) -> tuple[int | None, str]:
+        from app.perception.vision.defects import count_fingers
+
+        mask, reason = self.segmenter.silhouette(array, simulated=simulated)
+        if mask is None:
+            self.evidence = None
+            return None, reason
+        self.evidence = count_fingers(mask)
+        return self.evidence.fingers, self.evidence.reason
+
+    def reset(self) -> None:
+        # Only the votes are forgotten. The background is a fact about the scene,
+        # not about this question, and clearing it would make every new question
+        # start blind.
+        self._history.clear()
+
+
 __all__ = [
     "HandRead",
+    "DefectFingerCounter",
     "FingerCounter",
+    "MotionFingerCounter",
     "finger_profile",
     "raw_finger_count",
     "row_runs",

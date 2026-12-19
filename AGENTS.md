@@ -6,7 +6,7 @@ They are non-negotiable. If a task conflicts with a rule, stop and ask the user.
 ## 1. Safety (absolute)
 - The LLM / AI agent MUST NEVER directly control motors, GPIO, or send raw
   frames to the ESP32. Motor intent flows only through:
-  `AI agent -> MISSION PLANNER -> DETERMINISTIC CONTROLLER -> SAFETY GATE -> ESP32 -> L298N`.
+  `AI agent -> MISSION PLANNER -> DETERMINISTIC CONTROLLER -> SAFETY GATE -> ESP32 -> BTS7960`.
 - Every motor command must pass through `app.safety.gate.SafetyGate` and be
   encoded by `app.communication.protocol`. There is no `raw_write` path to motors.
 - Handle an emergency stop with the highest priority everywhere in the chain.

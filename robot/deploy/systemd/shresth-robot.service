@@ -1,25 +1,59 @@
 [Unit]
-Description=SHRESTH AI Robot Main Service
-After=network.target shresth-boot.service
+# ONE unit for the whole appliance. It used to be two, and two lost: see the
+# note under `Condition` below.
+Description=SHRESTH AI Robot Service (single unit; `auto` picks the drive half)
+Documentation=file:///home/krptech/piebot/docs/HARDWARE_BASELINE.md
+After=network-online.target sound.target shresth-boot.service
+Wants=network-online.target
 Requires=shresth-boot.service
+
+# NO ConditionPathExists and NO Conflicts here, deliberately.
+# Measured on this board 2026-10-18 20:46: after a reboot with BOTH
+# shresth-robot.service and shresth-vision.service enabled and /dev/esp32
+# present, the journal read
+#   "shresth-vision.service ... skipped, unmet condition check
+#    ConditionPathExists=!/dev/esp32"
+# and `journalctl -b 0 -u shresth-robot.service` had NO entries at all: the
+# vision unit's `Conflicts=shresth-robot.service` cancelled the robot's start
+# job, and then the condition removed the unit that was left. Neither brain
+# ran, the cameras, microphone and assistant were simply off, and the kiosk
+# honestly reported "no robot service on .../shresth-status.sock". A boot-time
+# unit must always start; which half it runs is decided by the program.
+# The same line of the journal is also the proof that udev has already created
+# /dev/esp32 by the time this unit is reached (~6 s into that boot), so `auto`
+# is never racing the device node.
 
 [Service]
 Type=simple
 User=krptech
 WorkingDirectory=/home/krptech/piebot
 Environment=PYTHONPATH=/home/krptech/piebot
-# Real backends. The ESP32-S3 shares the bench link over USB-CDC, and
-# /dev/ttyS0 is owned by the Pi's serial console, so the port must be set here.
-# It is pinned to the udev symlink for the Espressif VID:PID
-# (deploy/udev/99-shresth-esp32.rules), because the bare enumeration index
-# moves between /dev/ttyACM0 and /dev/ttyACM1 when the cable is reseated and
-# the unit then crash-loops on `device '/dev/ttyACM0' not present`.
-Environment=ROBOT_MODE=hardware-test
+# `auto` is resolved once, at startup, by app.core.modes.resolve_mode():
+# hardware-test when the UART node below exists, vision-only when it does not
+# (real cameras, microphone and AI, no drive system at all, motion refused
+# before anything is planned). It is never a runtime mode, so every layer below
+# still sees one of the four real modes and keeps its own rules.
+# The node is checked with os.path.exists, not lexists: a dangling udev symlink
+# means the chip went away, and that must read as "no drive system".
+Environment=ROBOT_MODE=auto
+# Pinned to the udev symlink for the Espressif VID:PID
+# (deploy/udev/99-shresth-esp32.rules -> /dev/esp32), never the bare
+# enumeration index. The live unit on this board carried
+# PIEBOT_UART_PORT=/dev/ttyACM0 until 2026-10-18, and that index moves between
+# ttyACM0 and ttyACM1 when the cable is reseated, which crash-loops the service
+# on `device '/dev/ttyACM0' not present`. /dev/ttyS0 is the Pi's serial console
+# and is never the robot.
 Environment=PIEBOT_UART_PORT=/dev/esp32
 # The appliance UI is a separate process that cannot open the same serial port,
 # so the runtime publishes status over a Unix socket in the user's runtime dir.
-# Without this the unit would fall back to /tmp and the kiosk would not find it.
+# Without this the unit falls back to /tmp and the kiosk goes blind.
 Environment=XDG_RUNTIME_DIR=/run/user/1000
+# The shipped YAML default is `llm.enabled: false`, because the robot must stay
+# usable with no model at all. This bench runs the assistant, so the documented
+# env override (docs/AI_AGENT.md) turns it on for this unit. It used to live
+# only on the vision unit, which meant a merged unit would have booted without
+# the thing the operator actually talks to.
+Environment=PIEBOT_LLM_ENABLED=true
 ExecStart=/usr/bin/python3 -m app.main
 Restart=on-failure
 RestartSec=5

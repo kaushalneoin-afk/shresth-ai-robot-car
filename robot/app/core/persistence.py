@@ -31,6 +31,7 @@ class RobotPersistentState:
     last_boot_mode: str | None = None
     last_shutdown_at: float | None = None
     last_shutdown_clean: bool = True
+    shutdown_duration_s: float | None = None
     last_estop: EstopRecord | None = None
     last_error: str | None = None
     updated_at: float = field(default_factory=time.time)
@@ -94,9 +95,11 @@ class RobotStateStore:
         self._state.last_boot_mode = mode
         self.save()
 
-    def record_shutdown(self, clean: bool = True, reason: str | None = None) -> None:
+    def record_shutdown(self, clean: bool = True, reason: str | None = None,
+                        shutdown_duration_s: float | None = None) -> None:
         self._state.last_shutdown_at = time.time()
         self._state.last_shutdown_clean = clean
+        self._state.shutdown_duration_s = shutdown_duration_s
         if reason:
             self._state.last_error = reason if not clean else self._state.last_error
         self.save()

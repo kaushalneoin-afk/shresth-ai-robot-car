@@ -1,0 +1,172 @@
+person
+hand
+face
+phone
+smartphone
+charger
+charging cable
+power bank
+earphones
+headphones
+earbuds
+laptop
+tablet
+computer mouse
+keyboard
+monitor
+television
+remote control
+camera
+smartwatch
+wristwatch
+clock
+alarm clock
+speaker
+microphone
+book
+notebook
+pen
+pencil
+marker
+highlighter
+eraser
+ruler
+scissors
+sharpener
+stapler
+tape
+glue
+paper
+envelope
+card
+wallet
+key
+keychain
+padlock
+lock
+hammer
+screwdriver
+wrench
+pliers
+ladder
+bag
+backpack
+handbag
+suitcase
+shopping bag
+paper bag
+box
+carton
+package
+basket
+bucket
+bottle
+water bottle
+thermos
+cup
+mug
+glass
+plate
+bowl
+spoon
+fork
+knife
+chopsticks
+straw
+kettle
+cooking pot
+frying pan
+cutting board
+apple
+banana
+orange
+mango
+bread
+biscuit
+chocolate
+chips packet
+candy
+egg
+milk packet
+sandwich
+pizza
+cake
+tomato
+potato
+onion
+chair
+table
+desk
+sofa
+bed
+pillow
+blanket
+curtain
+wardrobe
+cupboard
+drawer
+shelf
+mirror
+lamp
+bulb
+torch
+flashlight
+light switch
+power socket
+fan
+heater
+air conditioner
+refrigerator
+microwave
+oven
+washing machine
+dustbin
+broom
+mop
+brush
+comb
+towel
+soap
+shampoo
+toothbrush
+toothpaste
+razor
+tissue
+slippers
+shoes
+sandals
+socks
+shirt
+trousers
+jeans
+jacket
+sweater
+cap
+hat
+gloves
+umbrella
+sunglasses
+glasses
+toy
+teddy bear
+doll
+ball
+balloon
+candle
+lighter
+matchbox
+flower
+potted plant
+flowerpot
+medicine
+pill
+bandage
+thermometer
+mask
+bicycle
+car
+motorcycle
+bus
+truck
+dog
+cat

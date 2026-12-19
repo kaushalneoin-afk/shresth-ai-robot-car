@@ -1,0 +1,54 @@
+{
+ "_comment": "Measured on the source photograph by drawing these numbers back over it and looking at the result (assets/face grid overlay, 2026-11-01). Source pixels of the 1201x1600 original. scripts/prepare_face_asset.py rebases them into the baked asset; the runtime never detects a face, it reads this file.",
+ "crop": [
+  190,
+  230,
+  880,
+  1500
+ ],
+ "eyes": [
+  {
+   "box": [
+    285,
+    795,
+    460,
+    885
+   ],
+   "lid_rest_y": 808,
+   "lid_closed_y": 878,
+   "skin_strip_h": 22
+  },
+  {
+   "box": [
+    522,
+    795,
+    692,
+    885
+   ],
+   "lid_rest_y": 806,
+   "lid_closed_y": 876,
+   "skin_strip_h": 22
+  }
+ ],
+ "mouth": {
+  "box": [
+   360,
+   1085,
+   615,
+   1210
+  ],
+  "upper_lip_y": 1105,
+  "lip_line_y": 1142,
+  "jaw_pivot_y": 1060,
+  "corners": [
+   [
+    368,
+    1140
+   ],
+   [
+    606,
+    1136
+   ]
+  ]
+ }
+}

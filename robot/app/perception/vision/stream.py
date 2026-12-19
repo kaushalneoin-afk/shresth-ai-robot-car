@@ -16,18 +16,25 @@ Design rules, all enforced here:
   cooled and a free-running 15 fps loop is pure heat. Pausing marks the frames
   stale rather than pretending they are current.
 - A failed or unavailable role yields None, never the other role's frame.
+- An observer of the capture stream runs on the capture thread and must never be
+  able to stop it: its exceptions are counted and logged as `observer_error`,
+  deliberately not in `last_error`, because a broken model is not a dead camera
+  and must not be reported as one (AGENTS.md rule 2).
 
 Perception only: no motor path (AGENTS.md).
 """
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
 from app.perception.vision.multicam import ROLE_NAMES
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -82,9 +89,11 @@ class FrameStream:
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._grab_lock = threading.Lock()
+        self._observers: list[tuple[str | None, Callable]] = []
         self._opened = False
         self.grabs = 0
         self.last_error = ""
+        self.observer_error = ""
 
     # -- lifecycle ----------------------------------------------------------
 
@@ -207,6 +216,31 @@ class FrameStream:
             self.last_error = f"status: {exc}"
             return {}
 
+    # -- observers ----------------------------------------------------------
+
+    def add_observer(self, callback: Callable, *, role: str | None = None) -> None:
+        """Receive every captured frame, for a model that must outlive one question.
+
+        A finger count needs a memory of the scene, and the frames already being
+        captured are the only honest source of one: paying for extra captures to
+        build that memory would be heat and CPU the operator never asked for.
+        `role=None` sees every role and is expected to filter.
+        """
+        self._observers.append((role, callback))
+
+    def remove_observer(self, callback: Callable) -> None:
+        self._observers = [(role, fn) for role, fn in self._observers if fn is not callback]
+
+    def _notify(self, role: str, array, simulated: bool) -> None:
+        for want, callback in list(self._observers):
+            if want is not None and want != role:
+                continue
+            try:
+                callback(array, simulated=simulated)
+            except Exception as exc:  # noqa: BLE001 - a broken model is not a dead camera
+                self.observer_error = f"{type(exc).__name__}: {exc}"
+                logger.warning("frame observer on %s failed: %s", role, exc, exc_info=True)
+
     # -- capture ------------------------------------------------------------
 
     def capture_once(self) -> int:
@@ -239,6 +273,7 @@ class FrameStream:
                 with self._lock:
                     self._frames[role] = stored
                 self.grabs += 1
+                self._notify(role, stored.array, stored.simulated)
         return int((time.perf_counter() - started) * 1000)
 
     def _run(self) -> None:
@@ -262,6 +297,8 @@ class FrameStream:
         return {
             "running": self._running,
             "grabs": self.grabs,
+            "observers": len(self._observers),
+            "observer_error": self.observer_error,
             "cadence_s": self.cadence_s,
             "stale_ms": self.stale_ms,
             "idle_after_s": self.idle_after_s,

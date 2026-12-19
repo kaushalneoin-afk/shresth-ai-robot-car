@@ -187,17 +187,24 @@ class FastVisionSpy(VisionSpy):
     """A vision analyzer that also has the deterministic tiers wired in."""
 
     def __init__(self, fast: dict[str, Any] | None = None,
-                 fast_raises: Exception | None = None, **kwargs: Any) -> None:
+                 fast_raises: Exception | None = None,
+                 scene: dict[str, Any] | None = None, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self.fast = fast
         self.fast_raises = fast_raises
+        self.scene = scene
         self.fast_calls: list[str] = []
+        self.scene_calls: list[str] = []
 
     def describe_fast(self, question: str) -> dict[str, Any] | None:
         self.fast_calls.append(question)
         if self.fast_raises is not None:
             raise self.fast_raises
         return dict(self.fast) if self.fast is not None else None
+
+    def describe_scene(self, question: str) -> dict[str, Any] | None:
+        self.scene_calls.append(question)
+        return dict(self.scene) if self.scene is not None else None
 
 
 def make_agent(
@@ -599,6 +606,23 @@ class TestFastVisionTiers:
         assert vision.calls == [], "the VLM was asked a question already answered"
         assert client.prompts == []
 
+    def test_a_count_question_is_answered_without_the_text_model(self) -> None:
+        # "how many cups" names the thing in the plural, which the visual-question
+        # matcher used to miss - so the count left the camera for a model that can
+        # only invent a number.
+        client = FakeClient()
+        vision = FastVisionSpy(fast={"tier": "count", "answer": "I see two cups.",
+                                     "confident": True, "available": True,
+                                     "elapsed_ms": 780, "camera": "ground",
+                                     "simulated": False})
+        agent = make_agent(client, vision=vision, vision_enabled=False)
+        reply = agent.ask("how many cups are there?")
+
+        assert reply.text == "I see two cups."
+        assert reply.model == "fast-vision:count"
+        assert vision.calls == []
+        assert client.prompts == []
+
     def test_an_open_question_still_goes_to_the_vision_model(self) -> None:
         vision = FastVisionSpy(fast=None)
         agent = make_agent(FakeClient(), vision=vision, vision_enabled=True)
@@ -700,6 +724,43 @@ class TestFastVisionTiers:
         assert vision.calls == [], "the switched-off VLM was asked anyway"
         assert client.prompts == []
 
+    def test_an_open_ask_with_the_vlm_off_gets_the_labelled_composition(self) -> None:
+        """A switched-off model must not switch off looking.
+
+        "What do you see?" routes to no bounded tier, so on this board it used to
+        end in "I tried to look but could not". The composition of the tiers is
+        offered instead, and it is spoken as a list of recognitions - never as a
+        description of the room, which would be the text model inventing one.
+        """
+        client = FakeClient()
+        vision = FastVisionSpy(
+            fast=None,
+            scene={"tier": "scene", "answer": "I see a cup. That is all I "
+                                             "recognised.",
+                   "confident": True, "available": True, "recognised_only": True,
+                   "elapsed_ms": 420, "camera": "human", "simulated": False,
+                   "note": "deterministic fast-tier composition"})
+        agent = make_agent(client, vision=vision, vision_enabled=False)
+        reply = agent.ask("what do you see?")
+
+        assert reply.text == "I see a cup. That is all I recognised."
+        assert reply.model == "fast-vision:scene"
+        assert reply.degraded is False
+        assert vision.scene_calls == ["what do you see?"]
+        assert vision.calls == [], "the switched-off VLM was asked anyway"
+        assert client.prompts == [], "a model with no camera described a frame"
+
+    def test_a_composition_that_cannot_look_is_still_a_failed_look(self) -> None:
+        client = FakeClient({"reply": "A red ball sits in front of you.",
+                             "tools": []})
+        vision = FastVisionSpy(fast=None, scene=None)
+        agent = make_agent(client, vision=vision, vision_enabled=False)
+        reply = agent.ask("what do you see?")
+
+        assert client.prompts == []
+        assert reply.degraded is True
+        assert "देख नहीं पाया" in reply.text.lower()
+
     def test_no_vlm_and_no_tier_answer_is_not_invented_by_the_text_model(
         self,
     ) -> None:
@@ -711,7 +772,7 @@ class TestFastVisionTiers:
 
         assert client.prompts == [], "a model with no camera described a frame"
         assert reply.degraded is True
-        assert "could not" in reply.text.lower()
+        assert "देख नहीं पाया" in reply.text.lower()
 
     def test_an_action_is_not_answered_by_looking(self) -> None:
         # "Follow the person you see" is a mission request. Looking first would
@@ -860,7 +921,7 @@ class TestFalsePromiseSuppression:
                                        "tools": []}))
         reply = agent.ask("navigate to w2")
         assert "Requesting navigation" not in reply.text
-        assert "did not request" in reply.text.lower()
+        assert "मैंने वह एक्शन भेजा ही नहीं" in reply.text.lower()
 
     def test_promise_with_failed_tool_is_suppressed(self) -> None:
         # The tool ran but was refused, so the robot did not move either.
@@ -873,7 +934,7 @@ class TestFalsePromiseSuppression:
         )
         reply = agent.ask("navigate to w2")
         assert "Navigating to w2." not in reply.text
-        assert "did not request" in reply.text.lower()
+        assert "मैंने वह एक्शन भेजा ही नहीं" in reply.text.lower()
 
     def test_successful_motion_tool_passes_reply_through(self) -> None:
         agent = make_agent(
@@ -885,7 +946,7 @@ class TestFalsePromiseSuppression:
         )
         reply = agent.ask("navigate to w2")
         assert reply.text == "Navigating to w2."
-        assert "did not request" not in reply.text.lower()
+        assert "मैंने वह एक्शन भेजा ही नहीं" not in reply.text.lower()
 
     def test_status_answer_is_not_treated_as_promise(self) -> None:
         # Regression: an early version matched "Battery" and replaced a correct
@@ -946,7 +1007,7 @@ class TestUngroundedNumberSuppression:
         )
         reply = agent.ask("is anything close?")
         assert "44" not in reply.text
-        assert "could not confirm" in reply.text.lower()
+        assert "पुष्टि नहीं कर पाया" in reply.text.lower()
 
     def test_real_distance_is_kept(self) -> None:
         agent = make_agent(
@@ -958,7 +1019,7 @@ class TestUngroundedNumberSuppression:
         reply = agent.ask("is anything close?")
         assert "149" in reply.text
         assert "191" in reply.text
-        assert "could not confirm" not in reply.text.lower()
+        assert "पुष्टि नहीं कर पाया" not in reply.text.lower()
 
     def test_real_voltage_is_kept(self) -> None:
         agent = make_agent(
@@ -1016,7 +1077,7 @@ class TestFallbackBehaviour:
         agent = make_agent(FakeClient(), enabled=False)
         reply = agent.ask("start a patrol sweep")
         assert reply.degraded is True
-        assert "unavailable" in reply.text.lower()
+        assert "उपलब्ध नहीं" in reply.text.lower()
 
     def test_disabled_agent_no_llm_call_made(self) -> None:
         client = FakeClient()
@@ -1066,7 +1127,7 @@ class TestFallbackBehaviour:
         agent = make_agent(client)
         reply = agent.ask("emergency stop")
         assert reply.degraded is True
-        assert "operator" in reply.text.lower()
+        assert "ऑपरेटर" in reply.text.lower()
         # Crucially the agent does NOT claim it stopped anything.
         assert "stopped" not in reply.text.lower()
 
@@ -1495,7 +1556,7 @@ class TestChatMode:
         assert client.plain_prompts == [] and client.prompts == []
         assert reply.degraded is True
         assert "Sunny" not in reply.text
-        assert "no web search" in reply.text.lower()
+        assert "वेब सर्च नहीं" in reply.text.lower()
         assert [r.tool for r in reply.tool_results] == ["search_web"]
         assert reply.tool_results[0].unavailable is True
 
@@ -1625,7 +1686,7 @@ class TestInstantAnswers:
     def test_arithmetic_never_reaches_the_model(self) -> None:
         client = FakeClient(raises=OllamaClientError("the model must not be asked"))
         reply = chat_agent(client).ask("what is 2 plus 2")
-        assert reply.text == "2 plus 2 is 4."
+        assert reply.text == "2 प्लस 2 का उत्तर 4 है।"
         assert reply.degraded is False
         assert reply.model == "deterministic"
         assert reply.latency_s < 0.05
@@ -1634,7 +1695,7 @@ class TestInstantAnswers:
     def test_it_answers_even_with_the_llm_switched_off(self) -> None:
         client = FakeClient()
         agent = make_agent(client, enabled=False)
-        assert agent.ask("10 - 3").text == "10 minus 3 is 7."
+        assert agent.ask("10 - 3").text == "10 माइनस 3 का उत्तर 7 है।"
         assert client.plain_prompts == [], "the fast path is not an LLM path"
 
     def test_a_world_question_still_pays_the_model(self) -> None:
@@ -1654,7 +1715,7 @@ class TestInstantAnswers:
         agent = chat_agent(FakeClient(), log=log)
         agent.ask("6 x 7")
         assert agent.memory.recent()[-1].role == "agent"
-        assert agent.memory.recent()[-1].text == "6 times 7 is 42."
+        assert agent.memory.recent()[-1].text == "6 गुना 7 का उत्तर 42 है।"
 
     def test_warming_up_gets_a_cold_load_budget(self) -> None:
         client = FakeClient()
@@ -1756,3 +1817,209 @@ class TestChatStreaming:
             "hello there", on_sentence=said.append)
         assert said == []
         assert reply.text == "Whole answer."
+
+
+# --------------------------------------------------------------------------- #
+# Seek routing through the agent
+# --------------------------------------------------------------------------- #
+
+
+class _RaisingSceneVision(FastVisionSpy):
+    """A vision analyzer whose cached-read accessor blows up."""
+
+    def scene_snapshot(self) -> dict:
+        raise RuntimeError("detector thread is wedged")
+
+
+class TestAgentSeekRouting:
+    """"Find the bottle" is answered by looking, and only by the seek tier.
+
+    A seek is an order, not a question, so the text model would otherwise be
+    asked to answer it - and on a board with no wheels available a small model
+    replies "sure, heading there now". The fast tier owns the answer, but only
+    when it actually read the sentence as a seek, so a web lookup is never
+    stolen from the model by a shared verb.
+    """
+
+    def test_a_seek_is_answered_from_the_fast_tier_without_the_llm(self) -> None:
+        client = FakeClient()
+        vision = FastVisionSpy(fast={
+            "tier": "seek",
+            "answer": "I have found a bottle - it is on the right side of my view.",
+            "confident": True, "available": True, "elapsed_ms": 300,
+            "camera": "human", "simulated": False})
+        agent = make_agent(client, vision=vision, vision_enabled=True)
+
+        reply = agent.ask("find the bottle")
+
+        assert reply.text.startswith("I have found a bottle")
+        assert reply.model == "fast-vision:seek"
+        assert reply.degraded is False
+        assert vision.fast_calls == ["find the bottle"]
+        assert vision.calls == [], "the VLM was asked a seek the tier already answered"
+        assert client.prompts == [], "a seek reached the text model"
+
+    def test_a_seeking_verb_that_is_not_a_seek_still_reaches_the_model(self) -> None:
+        # The analyzer declines to read this as a seek, so the sentence must fall
+        # through to the model rather than be answered about the detector's
+        # vocabulary. A search tool is wired so the no-search shortcut is not what
+        # answers it - the model itself is.
+        client = FakeClient({"reply": "Here are the headlines.", "tools": []})
+        vision = FastVisionSpy(fast=None)
+        agent = make_agent(client, vision=vision, vision_enabled=True,
+                           search_fn=lambda q, n: {"results": []})
+
+        agent.ask("search the web for news")
+
+        assert client.prompts, "the model was skipped for a sentence it owns"
+        assert vision.calls == []
+
+    def test_scene_snapshot_is_none_with_nothing_wired(self) -> None:
+        agent = make_agent(FakeClient(), vision=None)
+        assert agent.scene_snapshot() is None
+
+    def test_scene_snapshot_never_raises_when_the_reader_does(self) -> None:
+        vision = _RaisingSceneVision()
+        agent = make_agent(FakeClient(), vision=vision, vision_enabled=True)
+        # A status read is never a crash: the mission path gets no context, not an
+        # exception, when the cached read blows up.
+        assert agent.scene_snapshot() is None
+
+
+# --------------------------------------------------------------------------- #
+# Bare asks: a short question nothing else claimed is answered by looking
+# --------------------------------------------------------------------------- #
+
+
+class TestAgentBareAskRouting:
+    """"what islam" was "what is this", and the eye is the fast answer to it.
+
+    Measured on the board 2026-11-02 through the real microphone: the English
+    recogniser returns the operator's pointed questions as "what islam", "what is
+    yours him" and "what is use him". None of them match a visual, seek or search
+    matcher, so each one reached `qwen2.5` and cost 8.5-14.5 s to say something
+    about a room the robot was looking at. The ONNX tiers see that frame in
+    1.6-1.9 s, so a short open question now looks first - and only a question the
+    deterministic answerer does not already own, so "what is your name" stays
+    conversation.
+    """
+
+    SCENE = {"tier": "scene", "answer": "I see a bottle. That is all I recognised.",
+             "confident": True, "available": True, "elapsed_ms": 1600,
+             "camera": "human", "simulated": False}
+
+    def test_a_mis_transcribed_pointed_ask_is_answered_by_looking(self) -> None:
+        client = FakeClient()
+        vision = FastVisionSpy(fast=None, scene=dict(self.SCENE))
+        agent = make_agent(client, vision=vision, vision_enabled=True)
+
+        reply = agent.ask("what islam")
+
+        assert reply.text.startswith("I see a bottle")
+        assert reply.model == "fast-vision:scene"
+        assert vision.scene_calls == ["what islam"]
+        assert client.prompts == [], "a short ask reached the 8-14 s text model"
+
+    def test_a_tier_that_matches_the_words_answers_before_the_composition(self) -> None:
+        client = FakeClient()
+        vision = FastVisionSpy(
+            fast={"tier": "identify", "answer": "That is a bottle.",
+                  "confident": True, "available": True, "elapsed_ms": 900,
+                  "camera": "human", "simulated": False},
+            scene=dict(self.SCENE))
+        agent = make_agent(client, vision=vision, vision_enabled=True)
+
+        reply = agent.ask("what is this")
+
+        assert reply.model == "fast-vision:identify"
+        assert vision.scene_calls == [], "the whole bench was read for one look"
+
+    def test_a_topic_the_deterministic_answerer_owns_is_not_stolen_by_the_look(
+            self) -> None:
+        client = FakeClient({"reply": "मेरा नाम श्रेष्ठ है।", "tools": []})
+        vision = FastVisionSpy(fast=None, scene=dict(self.SCENE))
+        agent = make_agent(client, vision=vision, vision_enabled=True)
+
+        agent.ask("what is your name")
+
+        assert vision.fast_calls == []
+        assert vision.scene_calls == [], "the camera answered a question about itself"
+        assert client.prompts, "an owned topic never reached the model either"
+
+    def test_a_who_why_when_or_how_ask_keeps_the_text_model(self) -> None:
+        # A frame cannot settle a cause, a person or a time, so those asks are not
+        # evidence about the bench no matter how short they are. The last one is
+        # short and starts with `what`, but the deterministic answerer owns that
+        # topic, which is the other half of the veto.
+        client = FakeClient({"reply": "Because of gravity.", "tools": []})
+        vision = FastVisionSpy(fast=None, scene=dict(self.SCENE))
+        agent = make_agent(client, vision=vision, vision_enabled=True)
+
+        for ask in ("who is he", "why sky is blue", "how are you",
+                    "what is the distance"):
+            agent.ask(ask)
+
+        assert vision.fast_calls == []
+        assert vision.scene_calls == []
+        assert len(client.prompts) == 4
+
+    def test_a_long_question_is_not_read_as_a_bare_ask(self) -> None:
+        # A sentence with a subject in it is a question for the model; the cap is
+        # what keeps "what is the best way to learn python" off the camera.
+        client = FakeClient({"reply": "Practice every day.", "tools": []})
+        vision = FastVisionSpy(fast=None, scene=dict(self.SCENE))
+        agent = make_agent(client, vision=vision, vision_enabled=True)
+
+        agent.ask("what is the best way to learn python")
+
+        assert vision.scene_calls == []
+        assert client.prompts
+
+    def test_a_bare_ask_with_nothing_to_look_with_still_reaches_the_model(
+            self) -> None:
+        # The look is a shortcut, never a dead end: with no tier and no composition
+        # available the turn must not be answered by a refusal to look.
+        client = FakeClient({"reply": "I am not sure what that is.", "tools": []})
+        vision = FastVisionSpy(fast=None, scene=None)
+        agent = make_agent(client, vision=vision, vision_enabled=True)
+
+        reply = agent.ask("what islam")
+
+        assert reply.text.startswith("I am not sure")
+        assert vision.scene_calls == ["what islam"]
+
+    def test_a_basic_knowledge_question_reaches_the_model_even_with_an_eye(
+            self) -> None:
+        # Reported by the operator on 2026-11-03: "what is llm" was answered with a
+        # description of the bench. `llm`, `gsm` and `ml` name concepts, not things
+        # in front of the camera, so the scene composition must not claim them even
+        # though it is always available and always confident.
+        client = FakeClient({"reply": "LLM ek aisa computer model hai jo bhasha "
+                                      "samajhta hai.", "tools": []})
+        vision = FastVisionSpy(fast=None, scene=dict(self.SCENE))
+        agent = make_agent(client, vision=vision, vision_enabled=True)
+
+        for ask in ("what is llm", "what is gsm", "what is ml"):
+            reply = agent.ask(ask)
+            assert reply.text.startswith("LLM") or client.prompts
+
+        assert vision.fast_calls == ["what is llm", "what is gsm", "what is ml"], \
+            "the free tier check was skipped"
+        assert vision.scene_calls == [], "the bench was spoken for a knowledge ask"
+        assert len(client.prompts) == 3
+
+    def test_a_pointed_ask_wearing_wrong_words_still_looks(self) -> None:
+        # The measured mis-hearings stay on the camera path: they name nothing, so
+        # every word in them belongs to the pointing vocabulary.
+        client = FakeClient({"reply": "I do not understand.", "tools": []})
+        vision = FastVisionSpy(fast=None, scene=dict(self.SCENE))
+        agent = make_agent(client, vision=vision, vision_enabled=True)
+
+        for ask in ("what islam", "what is yours him", "what is use him"):
+            reply = agent.ask(ask)
+            assert reply.model == "fast-vision:scene"
+
+        assert vision.scene_calls == ["what islam", "what is yours him",
+                                      "what is use him"]
+        assert client.prompts == []
+

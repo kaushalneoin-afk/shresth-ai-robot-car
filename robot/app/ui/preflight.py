@@ -37,8 +37,8 @@ FAIL = "fail"
 # headline that says motion is unavailable rather than a green READY.
 SEVERITY = {OK: 0, DISABLED: 0, SIMULATED: 1, DEGRADED: 2, UNKNOWN: 3, FAIL: 4}
 
-# BootUI row names (see app.ui.boot.BootUI).
-COMPONENTS = ("ESP32", "Sensors", "Cameras", "Vision", "Audio", "AI System", "Safety")
+# The kiosk's startup rows, in the order the screen draws them.
+COMPONENTS = ("ESP32", "Sensors", "Drive", "Cameras", "Vision", "Audio", "AI System", "Safety")
 
 _FRONT_CHANNELS = ("front_left", "front_center", "front_right")
 
@@ -126,6 +126,12 @@ class PreflightFacts:
     estop_latched: bool | None = None
     watchdog_armed: bool | None = None
     mission_running: bool = False
+
+    # Drive / autonomy. None means the loop has not reported it yet, which is not
+    # the same answer as "switched off".
+    navigation_enabled: bool | None = None
+    route_loaded: bool | None = None
+    route_configured: bool | None = None
 
 
 def _sim_or_ok(simulated: bool, detail: str) -> str:
@@ -324,6 +330,46 @@ def _ai(f: PreflightFacts) -> ComponentResult:
                            False, evidence)
 
 
+def _drive(f: PreflightFacts) -> ComponentResult:
+    """Whether this robot can drive itself, and what is stopping it.
+
+    A patrol that refuses to arm leaves the wheels still and puts the reason only
+    in the log. This row reads the operator's own two switches back to them -
+    `navigation.enabled` and whether the loaded route is one the runtime is
+    allowed to drive - so "why won't it patrol" has a screen answer.
+    """
+    evidence = {"navigation_enabled": f.navigation_enabled,
+                "route_loaded": f.route_loaded,
+                "route_configured": f.route_configured,
+                "mission_running": f.mission_running,
+                "motion_available": f.motion_available}
+    if not f.motion_available:
+        return ComponentResult("Drive", DISABLED,
+                               "no drive system in this process (vision-only)",
+                               f.simulated_backends, evidence)
+    if f.navigation_enabled is None or f.route_loaded is None:
+        return ComponentResult("Drive", UNKNOWN, "drive state not reported yet",
+                               f.simulated_backends, evidence)
+    if f.route_loaded:
+        if f.route_configured:
+            running = ", mission running" if f.mission_running else ""
+            return ComponentResult("Drive", OK, f"patrol route armed{running}",
+                                   f.simulated_backends, evidence)
+        # A route the planner built from its own placeholder coordinates. The
+        # runtime refuses to step it and unarms it on the next tick, so a route
+        # that is still loaded is a real anomaly rather than a config state.
+        return ComponentResult("Drive", DEGRADED,
+                               "placeholder route loaded; it will not be driven",
+                               f.simulated_backends, evidence)
+    if not f.navigation_enabled:
+        return ComponentResult("Drive", DISABLED,
+                               "autonomy off; spoken moves still drive",
+                               f.simulated_backends, evidence)
+    return ComponentResult("Drive", DISABLED,
+                           "autonomy on, patrol_route empty; patrol will not arm",
+                           f.simulated_backends, evidence)
+
+
 def _safety(f: PreflightFacts) -> ComponentResult:
     evidence = {"robot_state": f.robot_state, "gate_state": f.gate_state,
                 "estop_latched": f.estop_latched, "watchdog_armed": f.watchdog_armed,
@@ -373,6 +419,7 @@ def _safety(f: PreflightFacts) -> ComponentResult:
 _EVALUATORS = {
     "ESP32": _esp32,
     "Sensors": _sensors,
+    "Drive": _drive,
     "Cameras": _cameras,
     "Vision": _vision,
     "Audio": _audio,

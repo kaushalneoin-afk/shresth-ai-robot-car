@@ -11,6 +11,30 @@ from dataclasses import dataclass
 from typing import Any
 
 
+def local_ip(timeout_s: float = 2.0) -> str:
+    """The first address `hostname -I` reports, or "" when it reports none.
+
+    Shared with the status feed: the screen has to show the address the robot is
+    reachable on, and there is only one honest source for it - the same command
+    the connection path already uses. A failed or empty probe returns "", which
+    the UI renders as unknown; inventing a placeholder address would put a host
+    on the screen that nobody has ever connected to.
+    """
+    try:
+        result = subprocess.run(
+            ["hostname", "-I"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if result.returncode != 0 or not result.stdout:
+        return ""
+    parts = result.stdout.split()
+    return parts[0] if parts else ""
+
+
 @dataclass
 class NetworkInfo:
     ssid: str
@@ -204,18 +228,9 @@ class NetworkManager:
         )
 
     def _get_ip(self) -> str | None:
-        try:
-            result = subprocess.run(
-                ["hostname", "-I"],
-                capture_output=True,
-                text=True,
-                timeout=2,
-            )
-            if result.returncode == 0 and result.stdout:
-                return result.stdout.split()[0]
-        except Exception:
-            pass
-        return None
+        # None, not "", is this class's existing "no address" contract; the
+        # shared helper reports "" and the conversion stays here.
+        return local_ip() or None
 
     def clear_passwords(self) -> None:
         """Clear any passwords from memory."""

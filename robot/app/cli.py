@@ -17,8 +17,10 @@ from app.version import __version__
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="piebot", description="PieBot robot CLI")
     parser.add_argument(
-        "--mode", choices=["dev", "simulation", "hardware-test", "vision-only"],
-        help="override mode (vision-only: real camera and voice, no ESP32 or motion)"
+        "--mode",
+        choices=["dev", "simulation", "hardware-test", "vision-only", "auto"],
+        help="override mode (vision-only: real camera and voice, no ESP32 or motion; "
+             "auto: pick between those two from the ESP32 device node)"
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -53,9 +55,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 def cmd_env(args: argparse.Namespace) -> int:
     from app.core.lifecycle import RobotApplication
-    from app.core.modes import RobotMode
 
-    app = RobotApplication(mode=RobotMode(args.mode) if args.mode else None)
+    # The raw string, not RobotMode(...): `auto` is resolved inside
+    # RobotApplication.start(), which is exactly what this command is for.
+    app = RobotApplication(mode=args.mode or None)
     app.start()
     h = app.hardware
     print(f"robot_name : {app.config.robot_name}")
@@ -106,7 +109,7 @@ def cmd_demo(args: argparse.Namespace) -> int:
     from app.safety.service import MotorService
 
     config = load_robot_config()
-    sim = SimulatedEsp32(battery_mv=7_800)
+    sim = SimulatedEsp32(battery_mv=11_800)
     sim.open()
     link = Esp32LinkClient(sim, retries=1)
     link.open()

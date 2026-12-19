@@ -73,7 +73,7 @@ PONG seq=0      -> aa 55 02 00 00 f2
 | 0 | 0x01 | ESTOP_LATCHED — e-stop active, motors held until RESET |
 | 1 | 0x02 | WATCHDOG_STOP — heartbeat lost, motors held |
 | 2 | 0x04 | OBSTACLE_STOP — a sonar reading broke the obstacle threshold |
-| 3 | 0x08 | SONAR_FAULT — echo timeout on a triggered sensor |
+| 3 | 0x08 | SONAR_FAULT — a triggered sensor has NEVER echoed since boot (firmware ≥ 2.3.0; a beam that once echoed and now times out is open space and does not set this bit) |
 | 4 | 0x10 | BATTERY_LOW — ADC below `low_voltage_mv` |
 | 5 | 0x20 | BATTERY_CRITICAL — ADC below `critical_voltage_mv` |
 | 6 | 0x40 | MOTOR_FAULT — duty clamp/deadzone sanity failure |
@@ -87,7 +87,7 @@ has no wall clock, so all telemetry is timestamped relative to boot.
 | Value | Name | Reply |
 | --- | --- | --- |
 | 0x01 | INFO | firmware id/version, uptime_ms |
-| 0x02 | PINS | active GPIO map (from `config/wiring.h`) |
+| 0x02 | PINS | active GPIO map (from `config/wiring.h`), `m<en,rpwm,lpwm per side> s<trigs> <echoes> a<adc> e<estop> l<led>` — six motor fields, left module first. Nothing on the wire proves that order except `test_simulator_diag_pins_matches_generated_wiring`, so it is a tested contract, not a comment. |
 | 0x03 | STATS | counters: rx frames, crc errors, nacks, estops, motor cmds |
 | 0x04 | WATCHDOG_CFG | configured timeouts and thresholds |
 | 0x05 | SELF_TEST | non-motion self test: battery mV, sonar validity, halted state |
@@ -96,7 +96,10 @@ has no wall clock, so all telemetry is timestamped relative to boot.
 
 - Duties are in `[-100, 100]`. The ESP32 MUST clamp independently and refuse
   values outside this range (return NACK).
-- `brake` flag: pull both channels to brake state.
+- `brake` flag: pull both channels to brake state. On the BTS7960 (firmware
+  >= 2.4.0) that means the enable stays **HIGH** with RPWM and LPWM both HIGH —
+  a powered slow decay. On the old L298N map the same flag zeroed the enable, so
+  it braked in name and coasted on the bench.
 - Motion mapping (left/right duty): both + = forward, both - = reverse,
   unequal = turn (differential drive), one zero = pivot on one side.
 - On any latching ESTOP, the ESP32 holds motors at zero/brake until a RESET

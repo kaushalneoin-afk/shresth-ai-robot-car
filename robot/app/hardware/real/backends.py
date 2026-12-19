@@ -5,7 +5,7 @@ mode on a Linux Pi with the ESP32 present (see `require_hardware_host` /
 `check_device`). Every value they produce carries `simulated=False` — it is
 hardware truth.
 
-The ESP32 is the only device connected to the motors (via the L298N) and to
+The ESP32 is the only device connected to the motors (via 2x BTS7960) and to
 the four HC-SR04 units; the Pi speaks UART to it. These backends therefore
 encode/decode over `Esp32LinkClient`, never touch pins directly.
 """
@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING
 from app.config.models import VisionConfig
 from app.diagnostics.logging_setup import get_logger
 from app.hardware.base import (
+    SONAR_NO_TARGET_CM,
     BatteryMonitor,
     Camera,
     DistanceSample,
@@ -53,7 +54,7 @@ def _clamp_duty(value: int) -> int:
 
 
 class Esp32MotorDriver(MotorDriver):
-    """Maps duty intent onto the ESP32's L298N differential driver.
+    """Maps duty intent onto the ESP32's two BTS7960 modules, one per side.
 
     Construction is the only place a caller names this driver; every motor
     command still flows `MotorService -> gate -> ES32LinkClient` in the normal
@@ -85,26 +86,57 @@ class Esp32MotorDriver(MotorDriver):
 
 
 class RealUltrasonic(UltrasonicArray):
-    """Four HC-SR04 mounts read through the ESP32 SONAR_ALL telemetry."""
+    """Four HC-SR04 mounts read through the ESP32 SONAR_ALL telemetry.
+
+    Per-channel proof of life, held for as long as the port stays open. One
+    delivered distance from a beam proves that beam's whole path - TRIG pin,
+    wire, 5V->3.3V echo divider, transducer, ECHO pin - so every later silence
+    from it is an empty channel, and `SONAR_NO_TARGET_CM` is published with
+    `no_target` set: nothing inside the 400 cm the firmware measures to. A beam
+    that has never echoed stays `None`, which is what the gate refuses and the
+    ESP32 will not move under.
+
+    The latch is one-way on purpose. Absence of an echo cannot renew proof of a
+    wire, so this cannot tell "pointing down a long corridor" from "the echo wire
+    fell out after boot" - no HC-SR04 can. That is the limitation the operator
+    accepted instead of a robot that cannot leave a room; the remaining three
+    beams, the ESP32's own obstacle hold and the command watchdog still apply.
+    """
 
     def __init__(self, link: Esp32LinkClient) -> None:
         self.link = link
+        self._proven: set[str] = set()
 
     @property
     def labels(self) -> list[str]:
         return list(_LABELS)
+
+    @property
+    def proven(self) -> frozenset[str]:
+        """Channels that have echoed at least once since the port opened."""
+        return frozenset(self._proven)
 
     def scan(self) -> UltrasonicScan:
         raw = self.link.read_sonar()
         samples: dict[str, DistanceSample] = {}
         for label in _LABELS:
             dist = raw.get(label)
+            no_target = False
+            if dist is not None:
+                self._proven.add(label)
+                note = ""
+            elif label in self._proven:
+                dist, no_target = SONAR_NO_TARGET_CM, True
+                note = "no target within 400 cm"
+            else:
+                note = "has not echoed since the port opened"
             samples[label] = DistanceSample(
                 label=label,
                 angle_deg=_ANGLES[label],
                 distance_cm=dist,
                 simulated=False,
-                note="" if dist is not None else "no-echo",
+                note=note,
+                no_target=no_target,
             )
         return UltrasonicScan(samples=samples, simulated=False)
 

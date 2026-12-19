@@ -14,10 +14,12 @@ from app.ai.worker import AgentWorker, available_memory_mb
 
 
 class _Reply:
-    def __init__(self, text: str, degraded: bool = False, reason: str = "") -> None:
+    def __init__(self, text: str, degraded: bool = False, reason: str = "",
+                 cancelled: bool = False) -> None:
         self.text = text
         self.degraded = degraded
         self.reason = reason
+        self.cancelled = cancelled
         self.model = "test-model"
 
 
@@ -46,7 +48,7 @@ class _StreamingAgent:
     def __init__(self) -> None:
         self.calls: list[tuple[str, object]] = []
 
-    def ask(self, text: str, on_sentence=None) -> _Reply:
+    def ask(self, text: str, on_sentence=None, should_stop=None) -> _Reply:
         self.calls.append((text, on_sentence))
         if on_sentence is not None:
             on_sentence("first sentence.")
@@ -54,6 +56,28 @@ class _StreamingAgent:
 
     def warm_up(self) -> bool:
         return True
+
+
+class _InterruptibleAgent:
+    """Stays inside the first turn until a newer question replaces it."""
+
+    def __init__(self) -> None:
+        self.asked: list[str] = []
+        self.abandoned = False
+
+    def ask(self, text: str, on_sentence=None, should_stop=None) -> _Reply:
+        self.asked.append(text)
+        if on_sentence is not None:
+            on_sentence(f"heard {text}.")
+        if len(self.asked) == 1:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if should_stop is not None and should_stop():
+                    self.abandoned = True
+                    return _Reply("", cancelled=True)
+                time.sleep(0.01)
+            return _Reply("too slow")
+        return _Reply("second answer")
 
 
 def _meminfo(tmp_path: Path, available_kb: int | None) -> str:
@@ -182,13 +206,19 @@ class TestAgentWorkerThread:
             worker.request("boom?")
             assert _wait(lambda: worker.errors == 1)
             assert "model exploded" in worker.last_error
+            # The fault still ends the turn with a callback (empty text), because
+            # a heard question that produces no callback is silence to the
+            # operator - measured live 2026-11-23 as unanswered questions.
+            assert _wait(lambda: bool(spoken))
+            assert spoken[0][0] == ""
+            assert "model exploded" in spoken[0][1]["reason"]
             # The thread survives, so the next question still gets an answer.
             worker.agent = _FakeAgent(_Reply("still here"))
             assert worker.request("again?") is True
-            assert _wait(lambda: bool(spoken))
+            assert _wait(lambda: len(spoken) > 1)
         finally:
             worker.stop()
-        assert spoken[0][0] == "still here"
+        assert [text for text, _ in spoken][-1] == "still here"
 
     def test_stop_is_idempotent(self, tmp_path: Path) -> None:
         worker = AgentWorker(_FakeAgent(), lambda text, meta: None,
@@ -213,7 +243,11 @@ class TestAgentWorkerThread:
             worker.stop()
         assert fired == ["first sentence."]
         assert agent.calls[0][0] == "who are you?"
-        assert agent.calls[0][1] is callback
+        # The worker passes a guarded wrapper, so a sentence produced after the
+        # turn was replaced cannot reach the speaker; while the turn is live it
+        # must forward the sentence to the caller's callback unchanged.
+        assert callable(agent.calls[0][1])
+        assert agent.calls[0][1] is not callback
         assert seen == ["first sentence."]
 
     def test_a_plain_request_passes_no_callback(self, tmp_path: Path) -> None:
@@ -227,6 +261,53 @@ class TestAgentWorkerThread:
         finally:
             worker.stop()
         assert agent.calls[0][1] is None
+
+    def test_a_new_question_supersedes_the_turn_in_flight(
+        self, tmp_path: Path
+    ) -> None:
+        # The operator asked again while the model was still thinking. The old
+        # turn must be abandoned where it stands and its answer never spoken;
+        # only the newest question gets a voice.
+        agent = _InterruptibleAgent()
+        spoken: list[str] = []
+        worker = AgentWorker(agent, lambda text, meta: spoken.append(text),
+                             meminfo_path=_meminfo(tmp_path, 3_300_000)).start()
+        try:
+            assert worker.request("first question", on_sentence=spoken.append)
+            assert _wait(lambda: "heard first question." in spoken)
+            worker.interrupt()
+            assert worker.request("second question", on_sentence=spoken.append)
+            assert _wait(lambda: "second answer" in spoken)
+        finally:
+            worker.stop()
+        assert agent.abandoned is True
+        assert agent.asked == ["first question", "second question"]
+        assert spoken[-1] == "second answer"
+        assert "heard second question." in spoken
+        assert worker.status()["cancelled"] == 1
+        assert worker.turns == 1
+
+    def test_interrupt_drops_questions_still_waiting(self, tmp_path: Path) -> None:
+        # A question that has not started yet is not worth an answer the
+        # operator has already moved past. It is dropped unseen, and the
+        # question asked after the interrupt is the one that gets answered.
+        agent = _FakeAgent(delay_s=0.5)
+        worker = AgentWorker(agent, lambda text, meta: None,
+                             meminfo_path=_meminfo(tmp_path, 3_300_000)).start()
+        try:
+            assert worker.request("first") is True
+            assert _wait(lambda: worker.busy)
+            assert worker.request("second") is True
+            assert worker.interrupt() == 1
+            assert worker.status()["pending"] == 0
+            assert worker.request("third") is True
+            assert _wait(lambda: "third" in agent.asked)
+            assert _wait(lambda: worker.turns >= 1)
+        finally:
+            worker.stop()
+        assert agent.asked == ["first", "third"]
+        assert worker.status()["cancelled"] == 1
+        assert worker.turns == 1
 
 
 class TestRuntimeAgentWiring:
@@ -244,28 +325,39 @@ class TestRuntimeAgentWiring:
         assert RobotRuntime._init_agent_worker(runtime) is None
         assert runtime.agent_worker is None
 
-    def test_request_agent_without_a_worker_returns_false(self) -> None:
+    def test_request_agent_without_a_worker_still_answers(self) -> None:
+        # The turn may not end in silence. With no worker the runtime says what
+        # it can answer itself, and owns the turn so nothing downstream speaks
+        # a second answer.
         from types import SimpleNamespace
 
         from app.main import RobotRuntime
 
-        runtime = SimpleNamespace(agent_worker=None)
-        assert RobotRuntime._request_agent(runtime, "anything") is False
+        replies: list[str] = []
+        runtime = SimpleNamespace(
+            agent_worker=None,
+            config=SimpleNamespace(llm=SimpleNamespace(enabled=True)),
+            voice_service=SimpleNamespace(reply=replies.append),
+        )
+        assert RobotRuntime._request_agent(runtime, "anything") is True
+        assert len(replies) == 1
 
 
 class _WarmingAgent(_FakeAgent):
     """An agent that can be asked to load its model, like `AIAgent` can."""
 
-    def __init__(self, *, raises: Exception | None = None) -> None:
+    def __init__(self, *, raises: Exception | None = None,
+                 loads_after: int = 1) -> None:
         super().__init__()
         self.warm_calls = 0
         self.raises = raises
+        self.loads_after = loads_after
 
     def warm_up(self) -> bool:
         self.warm_calls += 1
         if self.raises is not None:
             raise self.raises
-        return True
+        return self.warm_calls >= self.loads_after
 
 
 class TestModelWarmUp:
@@ -316,3 +408,42 @@ class TestModelWarmUp:
         finally:
             worker.stop()
         assert agent.asked == ["who are you?"]
+
+    def test_a_cold_boot_is_retried_until_the_model_is_loaded(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        # Ollama loses this race on the board: on 2026-11-03, after a reboot, its
+        # single warm-up answer was `timed out waiting for llama-server to start`
+        # because the kiosk, the camera pipeline and the detector were starting on
+        # the same two cores. The model itself was fine - a curl moments later
+        # answered normally.
+        monkeypatch.setattr("app.ai.worker.WARM_UP_RETRY_S", 0.05)
+        agent = _WarmingAgent(loads_after=3)
+        worker = AgentWorker(agent, lambda text, meta: None,
+                             meminfo_path=_meminfo(tmp_path, 2_000_000)).start()
+        try:
+            assert _wait(lambda: agent.warm_calls >= 3)
+            time.sleep(0.3)
+            assert agent.warm_calls == 3
+        finally:
+            worker.stop()
+
+    def test_a_pending_retry_never_holds_up_an_operator(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        # The retry waits between attempts on the idle ticks only. Sleeping
+        # between attempts would make a question arrive up to one retry interval
+        # late, which is the latency this whole class exists to remove.
+        monkeypatch.setattr("app.ai.worker.WARM_UP_RETRY_S", 30.0)
+        agent = _WarmingAgent(loads_after=10**6)
+        replies: list[str] = []
+        worker = AgentWorker(agent, lambda text, meta: replies.append(text),
+                             meminfo_path=_meminfo(tmp_path, 2_000_000)).start()
+        try:
+            assert _wait(lambda: agent.warm_calls == 1)
+            assert worker.request("what is llm?") is True
+            assert _wait(lambda: bool(replies))
+            assert agent.asked == ["what is llm?"]
+            assert agent.warm_calls == 1
+        finally:
+            worker.stop()

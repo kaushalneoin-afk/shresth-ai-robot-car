@@ -21,12 +21,23 @@ _ONES = {
     "seven": 7, "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12,
     "thirteen": 13, "fourteen": 14, "fifteen": 15, "sixteen": 16, "seventeen": 17,
     "eighteen": 18, "nineteen": 19,
+    # Hindi, because the ear on this board is now Hindi and it prints Devanagari.
+    # Both spellings of a vowel-bearing word are listed: the recogniser returns
+    # "पाँच" and "पांच" for the same utterance, and a matcher that knew only one
+    # would answer "I don't know" to an arithmetic question it can do exactly.
+    "शून्य": 0, "जीरो": 0, "एक": 1, "दो": 2, "तीन": 3, "चार": 4, "पाँच": 5,
+    "पांच": 5, "छह": 6, "छ": 6, "सात": 7, "आठ": 8, "नौ": 9, "दस": 10,
+    "ग्यारह": 11, "बारह": 12, "तेरह": 13, "चौदह": 14, "पंद्रह": 15,
+    "पन्नी": 15, "सोलह": 16, "सत्रह": 17, "अठारह": 18, "उन्नीस": 19,
 }
 _TENS = {
     "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50, "sixty": 60,
     "seventy": 70, "eighty": 80, "ninety": 90,
+    "बीस": 20, "तीस": 30, "चालीस": 40, "पचास": 50, "साठ": 60, "सत्तर": 70,
+    "अस्सी": 80, "नब्बे": 90,
 }
-_SCALES = {"hundred": 100, "thousand": 1_000, "million": 1_000_000}
+_SCALES = {"hundred": 100, "thousand": 1_000, "million": 1_000_000,
+           "सौ": 100, "सो": 100, "हजार": 1_000, "हज़ार": 1_000}
 _NUMBER_WORDS = sorted([*_ONES, *_TENS, *_SCALES], key=len, reverse=True)
 
 # A spoken small-vocabulary STT gives "2 + 2" as either digits or words, so both
@@ -63,14 +74,33 @@ _OPERATORS: tuple[tuple[str, str], ...] = tuple(sorted((
     ("modulo", "%"),
     ("mod", "%"),
     ("%", "%"),
+    # The same three-phrase shape in Hindi. "और" is what a Hindi speaker actually
+    # says for "and"/"plus" - "दो और तीन" - and the imperative tails ("जोड़ दो",
+    # "घटाओ") are matched as prefixes of the operator word rather than as separate
+    # tokens, so no extra phrase is needed for them.
+    ("जोड़ दीजिए", "+"), ("जोड़ दीजिये", "+"), ("जोड़ दो", "+"), ("जोड़िए", "+"),
+    ("जोड़िये", "+"), ("जोड़ा", "+"), ("जोड़", "+"), ("और", "+"),
+    ("प्लस", "+"),
+    ("घटाइए", "-"), ("घटाओ", "-"), ("घटा दें", "-"), ("घटा", "-"),
+    ("कम करो", "-"), ("कम", "-"), ("माइनस", "-"),
+    ("गुणा करो", "*"), ("गुना करो", "*"), ("गुणा", "*"), ("गुना", "*"),
+    ("बारा", "*"),
+    ("भाग दें", "/"), ("भाग दो", "/"), ("भाग", "/"), ("बटा", "/"),
+    ("मॉड", "%"), ("मोड", "%"),
 ), key=lambda pair: len(pair[0]), reverse=True))
 
 _OP_WORDS = "|".join(
     re.escape(word) for word, _ in _OPERATORS
 )
 _OP_OF = dict(_OPERATORS)
-_LEAD = r"(?:what(?:'?s|\s+is|\s+are)?|tell\s+me|calculate|compute|solve|how\s+much\s+is)?"
-_TAIL = r"(?:\s+(?:is|are|equals?|equal\s+to|the\s+answer))?\s*[?=!.]*\s*"
+# Both languages in the lead and the tail, because the ear prints Hindi while an
+# operator can still speak English at it. Neither can change an answer: they only
+# decide whether the sentence is an arithmetic question at all.
+_LEAD = (r"(?:what(?:'?s|\s+is|\s+are)?|tell\s+me|calculate|compute|solve|"
+         r"how\s+much\s+is|बताओ|बताइए|कितना\s+है|कितने\s+हैं|कितनी\s+है)?")
+_TAIL = (r"(?:\s+(?:is|are|equals?|equal\s+to|the\s+answer|बराबर|कितने\s+होते\s+हैं|"
+         r"कितने\s+होते|कितना\s+है|कितनी\s+है|कितने|कितना|कितनी|होते\s+हैं|"
+         r"होता\s+है|आएगा|है|होंगे))?\s*[?=!.]*\s*")
 
 _INFIX = re.compile(
     rf"^\s*{_LEAD}\s*({_NUMBER})\s*({_OP_WORDS})\s*({_NUMBER}){_TAIL}$", re.I)
@@ -82,9 +112,11 @@ _PREFIX_OP = {
     "times": "*", "divide": "/", "mod": "%", "modulo": "%",
 }
 # Spelled out, because espeak-ng has to say the sentence: a bare "+" is read
-# differently by every voice, and "divided by" is never ambiguous.
-_PHRASE_OP = {"+": "plus", "-": "minus", "*": "times", "/": "divided by",
-              "%": "mod"}
+# differently by every voice, and "का भाग" is never ambiguous. Hindi is the spoken
+# language now, so the words are Hindi while the operands stay as Latin digits -
+# `-v hi` pronounces a digit group as the Hindi number word for it, which is both
+# correct and shorter than mapping 0-9999 into Devanagari here.
+_PHRASE_OP = {"+": "प्लस", "-": "माइनस", "*": "गुना", "/": "भाग", "%": "मॉड"}
 
 
 def _value(token: str) -> float | None:
@@ -166,6 +198,6 @@ def instant_answer(text: str) -> str | None:
 
     result = _apply(op, a, b)
     if result is None:
-        return "That has no answer, because you cannot divide by zero."
+        return "इसका कोई उत्तर नहीं है, क्योंकि शून्य से भाग नहीं दिया जा सकता।"
     phrase = _PHRASE_OP.get(op, op)
-    return f"{_spoken(a)} {phrase} {_spoken(b)} is {_spoken(result)}."
+    return f"{_spoken(a)} {phrase} {_spoken(b)} का उत्तर {_spoken(result)} है।"

@@ -7,6 +7,7 @@ it for hardware truth.
 from __future__ import annotations
 
 from app.hardware.base import (
+    SONAR_NO_TARGET_CM,
     BatteryMonitor,
     Camera,
     DistanceSample,
@@ -85,6 +86,10 @@ class MockUltrasonicArray(UltrasonicArray):
                     distance_cm=self.distances_cm[label],
                     simulated=True,
                     note="simulated",
+                    # A scenario written at the range ceiling means "this beam
+                    # sees nothing", so it gets the same sentence the real
+                    # backend gets instead of one that claims a bounced echo.
+                    no_target=self.distances_cm[label] == SONAR_NO_TARGET_CM,
                 )
                 for label in self._LABELS
             },
@@ -101,7 +106,8 @@ class MockUltrasonicArray(UltrasonicArray):
 
 
 class MockBatteryMonitor(BatteryMonitor):
-    def __init__(self, voltage_mv: int = 7_800) -> None:
+    # A healthy 3S pack at rest, matching configs/robot.default.yaml.
+    def __init__(self, voltage_mv: int = 11_800) -> None:
         self._voltage_mv = voltage_mv
 
     def set_voltage(self, voltage_mv: int) -> None:

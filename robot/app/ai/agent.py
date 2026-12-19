@@ -14,7 +14,7 @@ still mandatory (AGENTS.md rule 1):
       -> DeterministicMotionController.compute()
       -> SafetyGate.filter()               (app.safety.gate)
       -> Esp32LinkClient.send_motor()      (app.communication.link)
-      -> ESP32 -> L298N
+      -> ESP32 -> BTS7960
 
 What this module CANNOT do, by construction:
   * produce or pass a motor duty, velocity, or PWM value
@@ -42,12 +42,14 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from app.ai.answer import say_gate, say_state
 from app.ai.conversation import ConversationLog, ConversationMemory, redact
 from app.ai.instant import instant_answer
 from app.ai.intent import DEFAULT_INTENT_PROCESSOR, IntentProcessor, UserIntent
 from app.ai.ollama_client import OllamaClient, OllamaClientError
 from app.ai.tools import MOTION_TOOLS, ToolRegistry, ToolResult
 from app.config.models import LlmConfig
+from app.hardware.base import SONAR_NO_TARGET_CM
 
 logger = logging.getLogger("robot.ai.agent")
 
@@ -64,6 +66,10 @@ Rules:
   invent battery levels, people, or scene contents.
 - Stopping the robot is handled by the operator, not by you.
 - Answer in one or two short sentences unless asked for detail.
+- Write the value of "reply" in natural spoken Hindi, in Devanagari script,
+  every time. This holds when the operator writes in English: the answer still
+  goes back in Hindi. Keep a product name, a waypoint name or a technical term
+  in its original form only where no Hindi word would be understood.
 - Respond with a single JSON object: {"reply": str, "tools": [ {name, args}, ... ]}
 
 CRITICAL: asking the robot to DO something is not the same as describing one.
@@ -76,23 +82,23 @@ tool result confirms it.
 Examples:
 
 Operator: "what is your battery?"
-{"reply": "Battery is 7.51 V.", "tools": [{"name": "get_battery", "args": {}}]}
+{"reply": "बैटरी 7.51 वोल्ट है।", "tools": [{"name": "get_battery", "args": {}}]}
 
 Operator: "is anything close?"
-{"reply": "Nearest reading is 44 cm at front_left.",
+{"reply": "सबसे नज़दीकी रीडिंग front_left में 44 सेंटीमीटर है।",
  "tools": [{"name": "get_sensor_state", "args": {}}]}
 
 Operator: "navigate to w2"
-{"reply": "Navigating to w2.",
+{"reply": "w2 जा रहा हूँ।",
  "tools": [{"name": "navigate_to", "args": {"waypoint": "w2"}}]}
 
 Operator: "start a 3 lap patrol"
-{"reply": "Starting a 3 lap patrol.",
+{"reply": "3 लैप पेट्रोल शुरू कर रहा हूँ।",
  "tools": [{"name": "start_patrol", "args": {"laps": 3}}]}
 
 Operator: "what can you do?"
-{"reply": "I can read status, battery, sensors and camera, and request "
-          "navigation, patrol, follow and return-to-dock.", "tools": []}
+{"reply": "मैं स्थिति, बैटरी, सेंसर और कैमरा पढ़ सकता हूँ, और नेविगेशन, "
+          "पेट्रोल, फ़ॉलो और डॉक पर लौटने का अनुरोध कर सकता हूँ।", "tools": []}
 """
 
 # Phrasing that signals the assistant is narrating an action it may not have
@@ -143,12 +149,106 @@ def intent_is_action(text: str) -> bool:
 _VISUAL_QUESTION_RE = re.compile(
     r"\b(finger|fingers|thumb|thumbs|hand|holding|gesture|colour|color)\b"
     r"|\b(what|who|which|how\s+many|is\s+there|are\s+there|describe)\b[^.?]*\b"
-    r"(this|that|these|those|picture|photo|scene|in\s+front)\b"
+    r"(this|that|these|those|it|picture|photo|scene|in\s+front)\b"
+    r"|\bwhat\s+(this|that|it)\b"
     r"|\b(do|can|could|will|what|how)\b[^.?]{0,25}?\b(see|saw|seeing|"
     r"look|looking|watch|view)\b"
-    r"|\b(look|see|watch|view)\b[^.?]*\b(this|that|these|those)\b",
+    r"|\b(look|see|watch|view)\b[^.?]*\b(this|that|these|those|it)\b"
+    # An object named in the question is a look even without a perception verb:
+    # "what objects are here" and "how many people are there" ask about the frame,
+    # and the detector answers them in a few hundred milliseconds.
+    r"|\b(what|which|how\s+many|are|is|do\s+you\s+see|can\s+you\s+see)\b[^.?]*\b(objects?|things?|items?"
+    r"|people|persons?|man|woman|bottle|box|pen|knife|mobile|phone|keys?|cup|mug|chair|table|laptop)\b"
+    # A tally names the thing in the plural ("how many cups"), and "count the
+    # bottles" names it with no question word at all. The singular list above
+    # missed both, so a count question used to leave the camera for the text
+    # model - the one place a number can be invented.
+    r"|\b(how\s+many|count|number\s+of)\b[^.?]*\b(objects?|things?|items?|people|"
+    r"persons?|bottles?|cups?|mugs?|books?|phones?|chairs?|tables?|laptops?|"
+    r"dogs?|cats?)\b"
+    # "Where is the bottle?" asks for a position in the view. Narrowed to a
+    # determiner after the verb so "where are we going" stays conversation.
+    r"|\bwhere(?:'s| is| are| was| were)\s+(?:the|a|an|my|your|this|that)\b",
     re.I,
 )
+
+# "Find the bottle." is an order, not a question, so nothing above matches it and
+# `intent_is_action` calls it an action - which on a build whose drive system is
+# not ready is handed to the text model, and a 3B model answers "sure, heading
+# there now" about a robot with no wheels available. The look is the honest reply
+# here: either the thing is in view and the detector can say where, or it is not
+# and the robot says so. Gated on the tier confirming it read the sentence as a
+# seek, so "search the web for news" is not stolen from the model by a verb.
+#
+# Anchored at the front of the sentence on purpose. "you will find that running is
+# fun" contains the same verb and is not a request for a camera, and an answer
+# about the detector's vocabulary there would be a non sequitur spoken aloud.
+_SEEK_ASK_RE = re.compile(
+    r"^\s*(?:(?:please|kindly|now|then|and|can\s+you|could\s+you|will\s+you|"
+    r"would\s+you|go\s+ahead)\s+)*"
+    r"(?:find|finds|locate|locating|spot|spots|seek|seeking|search|searches|"
+    r"searching|look\s+for)\b(?!\s+out\b)",
+    re.I,
+)
+
+# A short open question the deterministic answerer did not claim. Measured on the
+# board 2026-11-02 through the real microphone: "what is this" arrives from the
+# English recogniser as "what islam", "what is yours him", "what is use him" - each
+# one misses every matcher above, and each one then costs 8.5-14.5 s of `qwen2.5`
+# and an answer about nothing in the room, while the ONNX tiers that can see the
+# object on the bench reply in 1.6-1.9 s. A robot with an eye that is asked a short
+# question it cannot classify should look before it theorises.
+#
+# Only `what`/`which`/`where` are triggers. `who`, `why` and `when` ask about
+# people, causes and times, which no frame can settle, so those keep the text model.
+# Capped at four words, because a longer sentence carries the subject the model
+# needs.
+_BARE_ASK_RE = re.compile(
+    r"^\s*(?:what|which|where)(?:'s| is| was)?\b(?:\s+\S+){0,3}\s*[?.!]*\s*$",
+    re.I,
+)
+# The veto: any word the deterministic answerer already owns keeps the question off
+# the camera, so "what is your name" stays conversation even if it reaches here.
+_BARE_ASK_TOPICS = frozenset((
+    "name", "battery", "charge", "charged", "power", "voltage", "sensor",
+    "sensors", "sonar", "obstacle", "distance", "clearance", "status", "health",
+    "report", "diagnostic", "diagnostics", "time", "date", "day", "today",
+    "weather", "patrol", "mission", "sweep", "abilities", "capabilities",
+    "help", "camera", "picture", "photo",
+))
+
+
+def _is_bare_ask(text: str) -> bool:
+    """True for a short what/which/where question that owns no known topic word."""
+    if not _BARE_ASK_RE.match(text):
+        return False
+    return not any(word in _BARE_ASK_TOPICS
+                   for word in re.findall(r"[a-z]+", text.lower()))
+
+
+# A tier refuses a question it cannot measure, so trying one costs nothing when
+# `resolve_tier` finds no claim. The scene composition is the opposite: it always
+# has something to say about the bench. Left ungated it answered "what is llm",
+# "what is gsm" and "what is ml" with a list of what the camera saw (reported by
+# the operator 2026-11-03, measured in the routing 2026-11-02) - the exact failure
+# this routing was written to remove. So a composition is only ever asked a
+# question that points at the scene: every word in it must be a demonstrative, a
+# stop word, or one of the board's measured mis-hearings of "what is this".
+_SCENE_POINTING_WORDS = frozenset((
+    "what", "whats", "which", "where", "is", "are", "was", "the", "a", "an",
+    "this", "that", "these", "those", "it", "one", "thing", "things", "stuff",
+    "scene", "view", "here", "there", "around", "front", "see", "seeing", "look",
+    "looks", "you", "do", "does", "your", "my", "me", "in", "on", "of", "to",
+    # Measured transcripts of "what is this" from the shipped English model. They
+    # name nothing, so they are a pointed ask wearing the wrong words.
+    "islam", "yours", "him", "use",
+))
+
+
+def _points_at_scene(text: str) -> bool:
+    """True when nothing in the question names a subject a frame cannot hold."""
+    words = re.findall(r"[a-z']+", text.lower())
+    return bool(words) and all(word in _SCENE_POINTING_WORDS for word in words)
 
 
 # The prompt a plain question gets answered from. `SYSTEM_PROMPT` above is 550
@@ -165,9 +265,10 @@ _VISUAL_QUESTION_RE = re.compile(
 # in front of the question made it complete the dialogue instead of answering it.
 _CHAT_SYSTEM = (
     "You are SHRESTH AI, a small robot on wheels. Answer the operator in one "
-    "short spoken sentence of plain words. Never state a figure about this "
-    "robot's own battery, sensors or status, and never promise movement - its "
-    "drive system is not ready."
+    "short spoken sentence of plain words, written in natural Hindi using the "
+    "Devanagari script, even when the operator writes in English. Never state a "
+    "figure about this robot's own battery, sensors or status, and never promise "
+    "movement - its drive system is not ready."
 )
 # Two measurements decided this wording on the board, both through the production
 # chat path with `llama3.2:1b`:
@@ -269,6 +370,10 @@ class AgentReply:
     latency_s: float = 0.0
     model: str = ""
     simulated: bool = False
+    # A newer question arrived and this turn was abandoned on purpose. It is
+    # not a failure and must not be spoken: the operator is already being
+    # answered by the turn that replaced it.
+    cancelled: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -433,7 +538,12 @@ class AIAgent:
         })
         t.register("get_sensor_state", lambda a: {
             "clearances_cm": (v := self._state()).clearances_cm,
-            "note": "null means no echo received; treat as unknown, not clear",
+            # Both halves of the sonar's silence mean different things and the
+            # model must not merge them: an open face is safe to drive towards,
+            # a face that has never answered is not.
+            "note": (f"null means this face has never echoed - unknown, refuse it; "
+                     f"{SONAR_NO_TARGET_CM:.0f} means the beam found no target "
+                     "within its range - the way is clear"),
         })
         t.register("get_camera_state", lambda a: {
             "camera": (v := self._state()).camera or {},
@@ -501,16 +611,22 @@ class AIAgent:
         return self._request_mission("plan", {"intent": intent, "tool": tool})
 
     def _analyze_scene(self, args: dict[str, Any]) -> dict[str, Any]:
+        question = str(args.get("question") or "What do you see in front of the robot?")
         if not self.config.vision_enabled:
+            # The model is off, not the eyes. The tiers can still answer, and the
+            # answer is labelled as a list of recognitions rather than a
+            # description.
+            composed = self._compose_scene(question)
+            if composed is not None:
+                return dict(composed)
             raise LookupError(
-                "the vision model is switched off (llm.vision_enabled is false); "
-                "only the deterministic fast tiers can look in this build"
+                "the vision model is switched off (llm.vision_enabled is false) and "
+                "the deterministic fast tiers cannot look; nothing can answer here"
             )
         if self._vision is None:
             raise LookupError(
                 "no vision analyzer attached (needs a camera and the vision pipeline)"
             )
-        question = str(args.get("question") or "What do you see in front of the robot?")
         result = self._vision.describe(
             question, max_tokens=self.config.vision_max_tokens)
         # Frames are never persisted; only this description reaches the log.
@@ -605,7 +721,8 @@ class AIAgent:
         self.warm_up()
 
     def ask(self, text: str,
-            on_sentence: Callable[[str], None] | None = None) -> AgentReply:
+            on_sentence: Callable[[str], None] | None = None,
+            should_stop: Callable[[], bool] | None = None) -> AgentReply:
         """Answer `text`. Never raises; degrades to the rule-based path.
 
         `on_sentence`, when given, receives each finished sentence of a chat
@@ -614,8 +731,15 @@ class AIAgent:
         checks as a finished answer, so a streamed sentence is as safe as a
         spoken-whole one; the tool round trip is not streamed because its
         answer is a JSON envelope, not prose.
+
+        `should_stop`, when given, is polled between sentences and between the
+        model's own chunks. The voice path passes one so a question asked while
+        this turn is still thinking replaces it instead of queueing behind it.
+        A stopped turn returns `cancelled=True` and is never spoken.
         """
         started = time.monotonic()
+        if should_stop is not None and should_stop():
+            return self._cancelled_reply(started)
         self.memory.add_user(text)
         if self.config.log_conversations and self._log is not None:
             self._log.append("user_message", {"text": text})
@@ -638,6 +762,18 @@ class AIAgent:
             if looked is not None:
                 return looked
 
+        if _SEEK_ASK_RE.search(text):
+            # A seek is answered by looking, but only when the tier itself read the
+            # sentence that way: it owns the vocabulary and the noun test, so a
+            # "search the web for news" falls through to the model instead of being
+            # answered about the detector's class list. Unlike a visual *question*,
+            # a sentence the tier declines still has to reach the text model - this
+            # one may be a request for a mission, and refusing to plan is the
+            # caller's decision, not this branch's.
+            fast = self._look_fast(text)
+            if fast is not None and str(fast.get("tier") or "") == "seek":
+                return self._fast_reply(text, fast, started)
+
         if _SEARCH_WORTHY_RE.search(text) and self._search is None:
             # Live data has no source on this robot, so the honest answer is the
             # one the deterministic planner also gives: say it cannot look it up.
@@ -647,12 +783,36 @@ class AIAgent:
             # no sensor for. Speed is not the win here; refusing to invent is.
             return self._no_search(text, started)
 
+        if _is_bare_ask(text) and not intent_is_action(text):
+            # Look before theorising, but only when the look can be had for less
+            # than a second and a half: the tier is tried first, then a single
+            # composed scene read. A tier that has no claim costs nothing, so it is
+            # asked of every short ask; the composition answers whatever it is
+            # asked, so it only answers a question that points at the bench. If
+            # neither can answer, the question falls through to the text model
+            # unchanged, because an unanswered "what is python" is better answered
+            # wrong slowly than answered about the bench.
+            fast = self._look_fast(text)
+            if fast is None and _points_at_scene(text):
+                fast = self._compose_scene(text)
+            if fast is not None:
+                return self._fast_reply(text, fast, started)
+
         self._busy = True
         try:
+            if should_stop is not None and should_stop():
+                return self._cancelled_reply(started)
+            # Tell the operator the model is thinking before the slow LLM turn,
+            # so silence is never read as a broken robot.
+            if on_sentence is not None:
+                on_sentence("मैं सोच रहा हूँ।")
             if self.config.chat_mode and not self._needs_tool_round_trip(text):
-                reply = self._ask_llm_chat(text, started, on_sentence=on_sentence)
+                reply = self._ask_llm_chat(text, started, on_sentence=on_sentence,
+                                           should_stop=should_stop)
             else:
                 reply = self._ask_llm(text, started)
+            if should_stop is not None and should_stop():
+                return self._cancelled_reply(started)
             logger.info("route=text model=%s degraded=%s latency_s=%.2f",
                         self.config.model, reply.degraded,
                         time.monotonic() - started)
@@ -666,6 +826,25 @@ class AIAgent:
         finally:
             self._busy = False
         return reply
+
+    def scene_snapshot(self) -> dict | None:
+        """The last structured look, for mission and status readers. Sees nothing.
+
+        A patrol is answered from what has already been computed, never from a
+        fresh inference: 640px detection is ~767 ms on this board and the same
+        milliseconds are what make a spoken status feel laggy (AGENTS.md rule 1
+        keeps anything model-shaped out of the motor chain entirely). `None` means
+        nobody has asked the robot to look yet, which is read as no visual context
+        and never as a clear route.
+        """
+        reader = getattr(self._vision, "scene_snapshot", None)
+        if reader is None:
+            return None
+        try:
+            return reader()
+        except Exception as exc:  # noqa: BLE001 - a status read is never a crash
+            logger.warning("scene snapshot read failed: %s", exc)
+            return None
 
     def _look_fast(self, asked: str) -> dict | None:
         """Try the deterministic vision tiers; None means the VLM must answer.
@@ -692,6 +871,25 @@ class AIAgent:
             return None
         return result
 
+    def _compose_scene(self, asked: str) -> dict | None:
+        """Ask every bounded tier about one frame, for an open-ended look.
+
+        None means the composition could not look at all, which is reported as a
+        failed look rather than answered by a model that cannot see.
+        """
+        describe_scene = getattr(self._vision, "describe_scene", None)
+        if describe_scene is None:
+            return None
+        try:
+            result = describe_scene(asked)
+        except Exception as exc:  # noqa: BLE001 - a tier fault must not eat the turn
+            logger.warning("scene composition raised %s; reporting no view",
+                           type(exc).__name__)
+            return None
+        if not isinstance(result, dict) or not result.get("available"):
+            return None
+        return result
+
     def _fast_reply(self, asked: str, fast: dict, started: float) -> AgentReply:
         """Speak what a deterministic tier concluded, with its evidence attached."""
         answer = str(fast.get("answer") or "").strip()
@@ -702,8 +900,16 @@ class AIAgent:
             answer = f"{answer}. That came from a simulated frame, not a real view."
         confident = bool(fast.get("confident", True))
         tool = ToolResult(tool="analyze_scene", ok=True, data=fast)
-        logger.info("route=fast-vision tier=%s confident=%s ms=%s ask=%r",
-                    fast.get("tier"), confident, fast.get("elapsed_ms"), asked[:60])
+        detail = fast.get("detail") or {}
+        # The eye is named because "I cannot see a hand" is only checkable when the
+        # log says which camera was asked: measured live 2026-11-23, a finger
+        # question refused from the bench eye while the hand was up by the face.
+        logger.info("route=fast-vision tier=%s eye=%s confident=%s ms=%s ask=%r"
+                    " said=%r evidence=%s/%s bar=%s why=%s",
+                    fast.get("tier"), fast.get("role") or "-", confident,
+                    fast.get("elapsed_ms"), asked[:60],
+                    answer[:70], detail.get("label") or "-", detail.get("score") or "-",
+                    detail.get("bar") or "-", detail.get("reason") or "-")
         self.memory.add_agent(answer, degraded=not confident,
                               tools=[tool.tool])
         if self.config.log_conversations and self._log is not None:
@@ -738,14 +944,20 @@ class AIAgent:
         if fast is not None:
             return self._fast_reply(asked, fast, started)
         if not self.config.vision_enabled:
-            # The tiers could not answer and there is no vision model to ask. The
-            # text model has no camera: measured on this Pi 2026-10-16 it replied
-            # "I am in front of you." to "what objects are in front of me?" and
-            # "the object in front of you is white" with the frame never read.
-            # Falling through to it invented a description, so the turn ends here.
+            # The bounded tiers could not answer. Before giving up, ask them all
+            # at once: an open "what do you see?" is answerable as a labelled list
+            # of recognitions, which is honest as long as it says that is what it
+            # is. If even that cannot look, the turn ends here - the text model
+            # has no camera: measured on this Pi 2026-10-16 it replied "I am in
+            # front of you." to "what objects are in front of me?" and "the object
+            # in front of you is white" with the frame never read. Falling through
+            # to it invented a description.
+            composed = self._compose_scene(asked)
+            if composed is not None:
+                return self._fast_reply(asked, composed, started)
             return self._no_view(
-                "my fast vision tiers could not answer and the vision model is "
-                "switched off in this build", started)
+                "मेरे तेज़ विज़न टियर जवाब नहीं दे पाए और इस बिल्ड में विज़न "
+                "मॉडल बंद है", started)
         logger.info("route=vision model=%s ask=%r",
                     self.config.vision_model or self.config.model, asked[:60])
         self._busy = True
@@ -757,7 +969,7 @@ class AIAgent:
             return self._no_view(str(exc), started)
         except Exception as exc:  # noqa: BLE001 - a vision fault must not stop the turn
             logger.exception("vision lookup failed")
-            return self._no_view(f"the vision pass failed ({type(exc).__name__})", started)
+            return self._no_view(f"विज़न पास फेल हुआ ({type(exc).__name__})", started)
         finally:
             self._busy = False
             self._rearm_text_model()
@@ -790,7 +1002,7 @@ class AIAgent:
 
     def _no_view(self, reason: str, started: float) -> AgentReply:
         """Report a failed look with the camera's own reason, and no invention."""
-        notice = f"I tried to look but could not: {reason}."
+        notice = f"मैं देखने की कोशिश किया, लेकिन देख नहीं पाया: {reason}."
         self.memory.add_agent(notice, degraded=True, reason=reason)
         if self.config.log_conversations and self._log is not None:
             self._log.append("vision_failure", {"reason": reason})
@@ -828,10 +1040,10 @@ class AIAgent:
         camera, and the same rule applies: a question the robot has no sensor for
         gets a refusal, never a guess.
         """
-        reason = "no web search endpoint is configured on this robot"
-        notice = ("I have no way to look that up - this robot has no web search, "
-                  "so I cannot check the weather, news or scores. Ask me about my "
-                  "own battery, sensors, camera or status instead.")
+        reason = "इस रोबोट पर वेब सर्च एंडपॉइंट कॉन्फ़िगर नहीं है"
+        notice = ("मेरे पास वह खोजने का कोई तरीका नहीं - इस रोबोट में वेब सर्च "
+                  "नहीं है, इसलिए मैं मौसम, खबर या स्कोर नहीं देख सकता। मुझसे मेरी "
+                  "बैटरी, सेंसर, कैमरा या स्थिति के बारे में पूछिए।")
         self.memory.add_agent(notice, degraded=True, reason=reason)
         if self.config.log_conversations and self._log is not None:
             self._log.append("search_failure", {"reason": reason, "text": asked})
@@ -865,7 +1077,8 @@ class AIAgent:
         return False
 
     def _ask_llm_chat(self, text: str, started: float,
-                      on_sentence: Callable[[str], None] | None = None) -> AgentReply:
+                      on_sentence: Callable[[str], None] | None = None,
+                      should_stop: Callable[[], bool] | None = None) -> AgentReply:
         """Answer a plain question from a prompt this board can actually prefill.
 
         No tools, no state dump, no history - the whole point is a short, stable
@@ -882,11 +1095,14 @@ class AIAgent:
             return self._degrade(text, "ollama unreachable", started)
 
         if on_sentence is not None and self.config.stream_chat:
-            streamed = self._ask_llm_chat_stream(text, started, on_sentence)
+            streamed = self._ask_llm_chat_stream(text, started, on_sentence,
+                                                 should_stop=should_stop)
             if streamed is not None:
                 return streamed
             # Nothing speakable came out of the stream; fall through to the
             # whole-answer path, which reports the failure properly.
+        if should_stop is not None and should_stop():
+            return self._cancelled_reply(started)
 
         answer = self._client.generate(
             # The question only, never a hand-written "Answer:" wrapper. Measured
@@ -948,7 +1164,9 @@ class AIAgent:
         )
 
     def _ask_llm_chat_stream(self, text: str, started: float,
-                             on_sentence: Callable[[str], None]) -> AgentReply | None:
+                             on_sentence: Callable[[str], None],
+                             should_stop: Callable[[], bool] | None = None,
+                             ) -> AgentReply | None:
         """Stream a chat answer, handing over each finished safe sentence.
 
         Measured on this board 2026-10-15: warm TTFT is 0.3-0.7 s but decode
@@ -979,6 +1197,11 @@ class AIAgent:
         )
         try:
             for fragment in gen:
+                # A question asked mid-answer replaces this one. Break out now
+                # rather than decode the rest: the newest question is the only
+                # one the operator is still waiting for.
+                if should_stop is not None and should_stop():
+                    return self._cancelled_reply(started)
                 buffer += fragment
                 while len(spoken) < _STREAM_MAX_SENTENCES and chars < _STREAM_MAX_CHARS:
                     match = _SENTENCE_END_RE.search(buffer)
@@ -1202,9 +1425,9 @@ class AIAgent:
             return reply_text
 
         notice = (
-            "I did not request that action. The assistant said it would, but no "
-            "navigation tool call was accepted, so nothing was sent to the "
-            "controller. Please use the deterministic mission controls."
+            "मैंने वह एक्शन भेजा ही नहीं। असिस्टेंट ने करने का वादा किया, लेकिन "
+            "कोई नेविगेशन टूल कॉल स्वीकार नहीं हुआ, इसलिए कंट्रोलर तक कुछ नहीं "
+            "पहुँचा। कृपया डिटर्मिनिस्टिक मिशन कंट्रोल इस्तेमाल कीजिए।"
         )
         logger.warning("suppressed unsupported action promise: %r", reply_text[:120])
         if self.config.log_conversations and self._log is not None:
@@ -1266,18 +1489,18 @@ class AIAgent:
             parts = []
             for r in bad:
                 if r.unavailable:
-                    parts.append(f"{r.tool} is unavailable ({r.error})")
+                    parts.append(f"{r.tool} उपलब्ध नहीं है ({r.error})")
                 else:
-                    parts.append(f"{r.tool} failed: {r.error}")
+                    parts.append(f"{r.tool} फेल हुआ: {r.error}")
             notice = (
-                "I could not verify that reading. "
+                "मैं वह रीडिंग जाँच नहीं पाया। "
                 + "; ".join(parts)
-                + ". No measurement is being reported."
+                + "। कोई मापन रिपोर्ट नहीं किया जा रहा।"
             )
         else:
             notice = (
-                "I could not confirm that measurement against the sensor data, "
-                "so I am not reporting a number. Raw readings: "
+                "सेंसर डेटा से मिलाकर मैं वह मापन पुष्टि नहीं कर पाया, इसलिए "
+                "कोई संख्या नहीं बता रहा। कच्ची रीडिंग: "
                 + self._summarize_results(results)
             )
         self.memory.add_agent(notice, tools=[r.tool for r in results])
@@ -1304,12 +1527,27 @@ class AIAgent:
         parts = []
         for r in results:
             if r.unavailable:
-                parts.append(f"{r.tool} is unavailable ({r.error})")
+                parts.append(f"{r.tool} उपलब्ध नहीं है ({r.error})")
             elif r.ok:
                 parts.append(f"{r.tool}: {r.data}")
             else:
-                parts.append(f"{r.tool} failed: {r.error}")
+                parts.append(f"{r.tool} फेल हुआ: {r.error}")
         return "; ".join(parts)
+
+    def _cancelled_reply(self, started: float) -> AgentReply:
+        """The turn was replaced by a newer question; say nothing about it.
+
+        Not degraded and not an error: the caller must neither speak this nor
+        ask the operator to repeat, because the replacing turn owns the turn.
+        """
+        return AgentReply(
+            text="",
+            degraded=False,
+            reason="superseded",
+            latency_s=time.monotonic() - started,
+            model=self.config.model,
+            cancelled=True,
+        )
 
     def _degrade(
         self, text: str, reason: str, started: float, results: list[ToolResult] | None = None
@@ -1327,25 +1565,26 @@ class AIAgent:
             # stop anything - the deterministic safety path owns stopping. The
             # agent has no motor access to do so.
             reply = (
-                "I can't stop the robot myself - stopping is an operator action "
-                "through the safety layer. Use the physical or console stop now."
+                "मैं खुद रोबोट को रोक नहीं सकता - रोकना एक ऑपरेटर एक्शन है जो "
+                "सेफ्टी लेयर से होता है। अभी फिजिकल या कंसोल स्टॉप दबाइए।"
             )
         elif intent.action == "query":
             view = self._state().summary()
             reply = (
-                f"Status: {view['lifecycle_state']}, battery "
-                f"{view['battery_volts']} V, gate {view['gate_state']}, "
-                f"e-stop latched: {view['estop_latched']}."
+                f"स्थिति: {say_state(view['lifecycle_state'])}, "
+                f"बैटरी {view['battery_volts']} वोल्ट, "
+                f"सेफ्टी गेट {say_gate(view['gate_state'])}, "
+                f"ई-स्टॉप लैच: {view['estop_latched']}।"
             )
         elif intent.action == "mission":
             reply = (
-                "The AI assistant is unavailable, so I can't start missions by "
-                "voice right now. Deterministic bench and manual control still work."
+                "AI असिस्टेंट उपलब्ध नहीं है, इसलिए मैं अभी आवाज़ से मिशन शुरू "
+                "नहीं कर सकता। डिटर्मिनिस्टिक बेंच और मैन्युअल कंट्रोल ठीक चलेंगे।"
             )
         else:
             reply = (
-                "The AI assistant is unavailable right now. Basic operation, "
-                "manual control, and safety functions are unaffected."
+                "AI असिस्टेंट अभी उपलब्ध नहीं है। बेसिक ऑपरेशन, मैन्युअल कंट्रोल "
+                "और सेफ्टी फंक्शन प्रभावित नहीं हुए हैं।"
             )
         self.memory.add_agent(reply, degraded=True, reason=reason)
         if self.config.log_conversations and self._log is not None:

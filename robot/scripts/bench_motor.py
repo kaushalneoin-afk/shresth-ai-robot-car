@@ -1,7 +1,7 @@
 """Bench: motor polarity-on-stand pulse through the FULL safety chain.
 
 Drives brief forward and reverse pulses via the real runtime chain
-`MotorController -> MotorService -> SafetyGate -> ESP32 -> L298N`, with the
+`MotorController -> MotorService -> SafetyGate -> ESP32 -> BTS7960`, with the
 wheels lifted on a stand. There is deliberately no raw duty / raw frame path
 here: the only dials are `LinearAngular` velocity targets.
 
@@ -41,8 +41,10 @@ def _parse_args() -> argparse.Namespace:
         "--pulse-s", type=float, default=2.0, help="pulse duration per direction (s)"
     )
     parser.add_argument(
-        "--reverse", action="store_true", default=True,
-        help="also run the reverse pulse (default on)",
+        "--reverse", action=argparse.BooleanOptionalAction, default=True,
+        help="also run the reverse pulse (default on); --no-reverse sends the "
+             "operator exactly one direction, which is what a supervised "
+             "step-at-a-time bench run asks for",
     )
     parser.add_argument(
         "--angular-rps", type=float, default=0.0,

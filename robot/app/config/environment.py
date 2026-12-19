@@ -18,7 +18,7 @@ from pathlib import Path
 from pydantic import BaseModel, Field, field_validator
 
 from app.config.loader import get_project_root, resolve_state_dir
-from app.core.modes import RobotMode
+from app.core.modes import AUTO, RobotMode
 
 _MAX_ENV_LINE = 4096
 
@@ -41,7 +41,12 @@ class EnvironmentConfig(BaseModel):
     @classmethod
     def _valid_mode(cls, value: str) -> str:
         mode = value.strip().lower()
-        allowed = {m.value for m in RobotMode}
+        # `auto` is allowed through here because $ROBOT_MODE lands in this field
+        # before anything resolves it, and a service that sets it must still boot.
+        # It is a resolver input, not a mode: app.core.modes.resolve_mode turns it
+        # into hardware-test or vision-only, and the factory and registry still
+        # reject the word, so no subsystem can act on an unresolved `auto`.
+        allowed = {m.value for m in RobotMode} | {AUTO}
         if mode not in allowed:
             raise ValueError(f"ROBOT_MODE must be one of {sorted(allowed)}; got {value!r}")
         return mode

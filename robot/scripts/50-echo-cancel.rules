@@ -1,0 +1,46 @@
+# WirePlumber rule to enable echo cancellation for iBall 360 Meet X microphone
+# Place in /usr/share/wireplumber/wireplumber.conf.d/ or /etc/wireplumber/wireplumber.conf.d/
+
+{
+  matches = [
+    {
+      device.name = "alsa_card.usb-Jieli_Technology_UACDemoV1.0_*"
+    }
+    {
+      device.name = "alsa_card.usb-Jieli_Technology_UACDemoV1.0_*"
+    }
+    {
+      device.name = "alsa_card.platform-fd500000.pcie-pci-0000_01_00.0-usb-0_1.3_1.0"
+    }
+    {
+      node.name = "~alsa_input.usb-Jieli_Technology_UACDemoV1.0*"
+    }
+    {
+      node.name = "~alsa_input.usb-Jieli_Technology_UACDemoV1.0*"
+    }
+    {
+      device.name = "~UACDemoV1*"
+    }
+    {
+      device.name = "~Jieli*"
+    }
+  ]
+  actions = {
+    update-props = {
+      -- Enable echo cancellation with WebRTC AEC
+      api.alsa.use-acp = true
+      api.acp.auto-profile = true
+      api.acp.auto-port = true
+      
+      -- Enable echo cancellation profile
+      api.alsa.profile = "echo-cancel"
+      
+      -- Alternative: use ACP (Audio Control Protocol) for echo cancellation
+      -- api.acp.auto-profile = true
+      -- api.acp.auto-port = true
+      
+      -- Alternative: Use filter chain with echo-cancel module
+      -- session.filter-chain = "echo-cancel"
+    }
+  }
+}

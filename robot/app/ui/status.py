@@ -10,8 +10,8 @@ main loop.
 Threading rules (these are the whole point of the design):
 - Anything that touches the serial link runs on the runtime tick
   (`StatusBoard.refresh_fast()`), never in the socket thread.
-- Non-serial probes (ALSA, /dev/video*, Ollama) run on their own thread and
-  only write cached facts.
+- Non-serial probes (ALSA, /dev/video*, Ollama, `hostname -I`) run on their own
+  thread and only write cached facts.
 - Client commands are put on a queue and executed by the main loop.
 """
 
@@ -44,6 +44,15 @@ from app.ui.preflight import (
 logger = logging.getLogger("robot.ui.status")
 
 PROTOCOL_VERSION = 1
+# How long a reported person is believed to still be standing there. The face
+# greeter looks once every couple of seconds at most, so this is a few of its own
+# intervals: long enough to survive one slow look, short enough that an empty room
+# is not stared at for a minute after somebody leaves it.
+PERSON_STALE_S = 6.0
+# A `say` request becomes a TTS job on the same box that is rendering the face, so
+# the panel cannot be used to queue a paragraph. Long enough for a sentence, short
+# enough that one stuck finger on the screen cannot stall the voice queue.
+SAY_MAX_CHARS = 160
 
 
 def default_socket_path() -> Path:
@@ -102,6 +111,21 @@ class StatusBoard:
     startup_warnings: list[str] = field(default_factory=list)
     mission: str = ""
     voice_activity: str = ""
+    # The shape of the audio the speaker is playing right now, measured from the
+    # exact bytes before playback (`app.voice.envelope`). Non-None means "sound
+    # in flight"; the producer sets it back to None the moment `play` returns,
+    # because nothing else on this machine can tell whether audio is still going.
+    speech: dict[str, Any] | None = None
+    # Where the eye system's subject is, normalised to their frame: (-1,-1) far
+    # top-left to (1,1) far bottom-right. None means nobody was seen, which is the
+    # value that lets the animated eyes stop tracking a person who walked away.
+    # Written by the face greeter, never by the display thread.
+    person: tuple[float, float] | None = None
+    person_at: float = 0.0
+    # The address the robot is reachable on, probed on the slow thread because
+    # reading it shells out to `hostname -I`. "" is unknown and stays unknown:
+    # no placeholder address is ever published.
+    address: str = ""
     # The words, not just the state: with the 3.5 mm jack as the only audio sink
     # on this board, a reply nobody can hear is invisible unless the screen says
     # what was heard and what was answered.
@@ -128,6 +152,16 @@ class StatusBoard:
         """Queue a UI request for the main loop (never executed here)."""
         with self._lock:
             self.commands.append(dict(command))
+
+    def set_person(self, center: tuple[float, float] | None) -> None:
+        """Where the eye system's subject is, or None for an empty room.
+
+        Both halves move together under the lock, so a snapshot can never pair a
+        new position with an old timestamp and drop a person it should be showing.
+        """
+        with self._lock:
+            self.person = center
+            self.person_at = time.time() if center is not None else 0.0
 
     def pop_commands(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -180,6 +214,9 @@ class StatusBoard:
             estop_latched=self.estop_latched,
             watchdog_armed=self.watchdog_armed,
             mission_running=bool(self.mission),
+            navigation_enabled=self.facts.navigation_enabled,
+            route_loaded=self.facts.route_loaded,
+            route_configured=self.facts.route_configured,
         )
         return facts
 
@@ -188,6 +225,11 @@ class StatusBoard:
         with self._lock:
             for key, value in kwargs.items():
                 setattr(self.facts, key, value)
+
+    def set_address(self, address: str) -> None:
+        """Publish the host address probed off the tick. "" means unknown."""
+        with self._lock:
+            self.address = str(address or "")
 
     # -- readers ---------------------------------------------------------- #
 
@@ -231,7 +273,15 @@ class StatusBoard:
                 "startup_failed": list(self.startup_failed),
                 "startup_warnings": list(self.startup_warnings),
                 "mission": self.mission,
+                "address": self.address,
                 "voice_activity": self.voice_activity,
+                "speech": self.speech,
+                # A face seen more than a few looks ago is not a person still
+                # standing there, and eyes held on an empty room are the invented
+                # status this project bans - so this one expires on its own.
+                "person": (list(self.person) if self.person is not None
+                           and time.time() - self.person_at <= PERSON_STALE_S
+                           else None),
                 "last_heard": self.last_heard,
                 "last_spoken": self.last_spoken,
                 "face_state": self.face_state,
@@ -410,7 +460,7 @@ class StatusServer:
         if not isinstance(message, dict):
             return
         command = message.get("cmd")
-        if command in ("estop", "stop", "clear_estop"):
+        if command in ("estop", "stop", "clear_estop", "drive", "start_roaming", "stop_roaming"):
             # `clear_estop` is queued like every other request and executed by
             # the runtime, which verifies the ESP32's live fault flags first.
             # Nothing here decides whether the robot is safe to re-arm.
@@ -419,6 +469,17 @@ class StatusServer:
                 self.on_command(payload)
             else:
                 self.board.push_command(payload)
+        elif command == "say":
+            # Queued with the same one-way handshake as an e-stop, and it can
+            # only ever reach the speaker: the runtime runs it through the voice
+            # service's announcement queue, the one a greeting already uses.
+            text = str(message.get("text") or "")[:SAY_MAX_CHARS].strip()
+            if text:
+                payload = {"cmd": "say", "text": text, "source": "ui"}
+                if self.on_command is not None:
+                    self.on_command(payload)
+                else:
+                    self.board.push_command(payload)
         elif command == "snapshot":
             logger.debug("client requested an immediate snapshot")
 
@@ -465,15 +526,27 @@ class StatusClient:
             self._sock = None
         self._buffer = b""
 
-    def poll(self) -> dict[str, Any] | None:
+    def poll(self, timeout_s: float | None = None) -> dict[str, Any] | None:
         """Return the newest snapshot without blocking past the timeout.
 
         Only the last line read this call is returned: the server may have
         already queued several snapshots and the newest is the truth.
+
+        `timeout_s` overrides how long this pass waits for a line, and 0.0 means
+        "take whatever has already arrived, otherwise nothing". The render loop
+        needs that: the server pushes twice a second, so a frame that waits for a
+        push is a 500 ms frame, and a face drawn twice a second cannot follow a
+        syllable.
         """
         if not self.connect():
             return None
         assert self._sock is not None
+        wait = self.timeout_s if timeout_s is None else float(timeout_s)
+        if wait <= 0.0:
+            self._sock.setblocking(False)
+        else:
+            self._sock.setblocking(True)
+            self._sock.settimeout(wait)
         newest: dict[str, Any] | None = None
         try:
             chunk = self._sock.recv(65536)
@@ -488,6 +561,10 @@ class StatusClient:
                     newest = json.loads(line.decode("utf-8"))
                 except json.JSONDecodeError:
                     logger.warning("dropped malformed status line")
+        except BlockingIOError:
+            # Nothing had arrived yet. Not a fault and not a dead feed: the caller
+            # decides what to do with a frame that carries no new snapshot.
+            return None
         except TimeoutError:
             # No new snapshot this pass: the caller keeps the previous one.
             return None
@@ -501,6 +578,12 @@ class StatusClient:
             return False
         assert self._sock is not None
         try:
+            # A render loop that reads without waiting leaves the socket
+            # non-blocking, and `sendall` on one would raise exactly as if the
+            # link were down. Put it back: an e-stop must never fail because the
+            # last frame took an empty socket.
+            self._sock.setblocking(True)
+            self._sock.settimeout(self.timeout_s)
             self._sock.sendall((json.dumps(message) + "\n").encode("utf-8"))
         except OSError as exc:
             self.last_error = f"{type(exc).__name__}: {exc}"

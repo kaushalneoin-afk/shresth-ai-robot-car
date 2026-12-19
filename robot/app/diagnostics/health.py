@@ -1,6 +1,6 @@
 """Runtime health / diagnostics snapshot builder.
 
-`safety` uses these to decide fault handling; dashboards and CLI use them to
+`safety` uses these to decide fault handling; the kiosk and CLI use them to
 report. Every entry must say whether it is `simulated` or real — never guess.
 """
 

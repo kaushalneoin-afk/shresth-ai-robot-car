@@ -1,0 +1,379 @@
+================================================================================
+PIEBOT - DRIVE FAULT REPORT  (for manual bench intervention)
+Date: 2026-10-29 (IST, late night)
+Scope: WHY BOTH WHEEL SIDES DO NOT TURN TOGETHER
+Author: software/telemetry side. All numbers below are MEASURED on the real
+        Pi + ESP32 + L298N bench. Nothing in this report is simulated.
+================================================================================
+
+1. THE MACHINE
+--------------------------------------------------------------------------------
+  - Raspberry Pi (runs the safety service) --+-- UART --> ESP32 (firmware)
+                                             |          |-- 4 HC-SR04 sonars
+                                             |          |    (front-left, front-center,
+                                             |          |     front-right, rear)
+                                             |          +--> L298N dual H-bridge module
+  - L298N outputs:  OUT1/OUT2 = one side,  OUT3/OUT4 = the other side.
+    Each side has TWO motors (front + rear) wired in PARALLEL across one OUT pair.
+  - Motors: Robocraze TIFMC0161 gear motors, 3-12 V, 100 RPM (vendor spec).
+  - Battery: 3S LiPo, 12.0-12.6 V. NOT sensed by the Pi (GPIO9 divider not
+    wired, battery.protect_motion: false), so the Pi reports "BATTERY None mV".
+    All voltage statements in this report come from the operator's own multimeter.
+  - The robot is on a STAND (wheels off the ground) for every run below, so no
+    wheel is carrying the vehicle's weight and the drivetrain cannot load itself.
+
+  CONFIRMED CONTROL WIRING (read off the module's own silkscreen by the operator
+  on 2026-10-29, and unchanged since):
+
+      L298N pin   ESP32 GPIO     Function
+      ---------   ----------     -----------------------------
+      ENA         12             left-channel  PWM / speed
+      IN1         13             left-channel  direction
+      IN2         14             left-channel  direction
+      ENB          8             right-channel PWM / speed
+      IN3         10             right-channel direction
+      IN4         11             right-channel direction
+      5V (x2)     -              LEFT BARE - no jumper installed
+
+    Every wire is in the hole matching its label. The row is not reversed and
+    not shifted. There is no 5V-to-EN jumper, so the ESP32 never fights the
+    module's onboard 5V regulator, and no 5V reaches an ESP32 pin.
+
+  IMPORTANT NAMING TRAP - the two sides are CROSSED at the module:
+      software "left" byte  -> ENA/IN1/IN2 -> OUT1/OUT2  -> PHYSICAL RIGHT wheels
+      software "right" byte -> ENB/IN3/IN4 -> OUT3/OUT4  -> PHYSICAL LEFT  wheels
+    Direction inversion flags are both OFF (configs/hardware.yaml:
+    left_reversed: false, right_reversed: false), so the wire carries exactly
+    the sign the controller asked for. There is no hidden sign flip anywhere.
+
+  Because of that crossing, this report always says PHYSICAL LEFT / PHYSICAL
+  RIGHT for what a person sees at the robot, and "byte" for what the software
+  sent. Do not mix them up when re-testing.
+
+
+2. THE SYMPTOM, IN ONE SENTENCE
+--------------------------------------------------------------------------------
+  The PHYSICAL LEFT pair (module channel B: ENB/GPIO8, IN3/GPIO10, IN4/GPIO11,
+  OUT3/OUT4) turns both of its wheels whenever it is the ONLY channel commanded,
+  in either direction of rotation, at duty 60 and at duty 100 - and it does not
+  turn at all as soon as the other channel (module channel A) is also energised,
+  whether the two duties are equal (60/60) or unequal in either assignment
+  (80/60 and 60/80). The PHYSICAL RIGHT pair turns in every case tested.
+
+
+3. WHAT WAS MEASURED (this session, 2026-10-29)
+--------------------------------------------------------------------------------
+  Every run: stock config, wheels on the stand, operator watching per wheel.
+  configs/robot.default.yaml md5 = df0a17b2f7ba226458259d062dbc7011 BEFORE AND
+  AFTER every run - no configuration, safety limit, clearance rule, watchdog,
+  e-stop or inversion flag was changed at any point.
+
+  RUN A  23:04 IST  --channel right --wheel-duty 60  (6 s hold)
+         Byte on the wire: PHYSICAL LEFT +60, PHYSICAL RIGHT 0 (coasting).
+         approved=60  vetoed=0  chip-refused=0   ESP32 uptime 9156 -> 15227 ms
+         (no reset).  (0,+60) HELD for 51 frames, no zero-duty frame.
+         OPERATOR: "only left pair" turned - both wheels of it.
+         >> This was the FIRST TIME in the project's history that channel B was
+            ever commanded with IN3 (GPIO10) HIGH. It worked. That closes the
+            last "a direction wire is dead" theory.
+
+  RUN B  23:09 IST  --channel both --linear-mps 0.7 --angular-rps -1.0526 (6 s)
+         Bytes: PHYSICAL RIGHT +80, PHYSICAL LEFT +60, held 40 frames.
+         approved=60  vetoed=0  chip-refused=0, no reset.
+         OPERATOR: only the PHYSICAL RIGHT pair turned.
+
+  RUN C  23:09 IST  --channel both --linear-mps 0.7 --angular-rps +1.0526 (6 s)
+         Bytes: PHYSICAL RIGHT +60, PHYSICAL LEFT +80, held 40 frames.
+         approved=60  vetoed=0  chip-refused=0, no reset.
+         OPERATOR: only the PHYSICAL RIGHT pair turned.
+
+  Pre-flight state for all three (read from the live service, no outage):
+         sonars {front_left 26-28, front_center 30-31, front_right 26, rear 17} cm
+         ESP32 flags 128 (POWERED_ON), ESTOP_LATCHED False, watchdog armed.
+
+  HISTORICAL RECORD (from docs/HARDWARE_BASELINE.md, earlier dates, same board):
+         PHYSICAL RIGHT alone, byte +60          -> turned
+         PHYSICAL RIGHT alone, byte -100         -> turned
+         PHYSICAL LEFT  alone, byte -100         -> turned
+         PHYSICAL LEFT  alone, byte +60          -> turned  (RUN A, this session)
+         BOTH at -100/-100                       -> RIGHT turned, LEFT silent,
+                                                    chip RESET (uptime restarted,
+                                                    /dev/ttyACM0 re-enumerated)
+         BOTH at  -60/ -60                       -> RIGHT turned, LEFT silent
+         BOTH at -100/ -20                       -> RIGHT turned; the -20 side was
+                                                    below the stiction floor, so it
+                                                    was never actually doing work
+                                                    (see section 5, item 6)
+
+  So all four combinations of (side x direction of rotation) are now PROVEN to
+  work in isolation. The fault only exists when both channels are commanded.
+
+
+4. WHAT THE SOFTWARE IS PROVEN TO HAVE DONE (so nobody wastes time here)
+--------------------------------------------------------------------------------
+  For each of RUN B and RUN C the harness logged the exact bytes leaving the Pi:
+  both duties present in the same frame, held continuously for 4 seconds, every
+  frame accepted by the Pi safety gate (vetoed=0), every frame accepted by the
+  ESP32 (chip-refused=0), no CRC error, no NACK, no watchdog event, no chip
+  reset. The ESP32 firmware writes the two channels from one frame with separate
+  enable pins and no branch that can skip one of them. The Pi's command chain is
+  the sanctioned one throughout:
+
+      AI/planner -> deterministic controller -> SAFETY GATE -> protocol encode
+                 -> UART -> ESP32 (own clamps) -> L298N
+
+  CONCLUSION: the software asked for both sides, and the ESP32 pins were driven
+  for both sides. The problem is downstream of the ESP32's GPIO pads. There is
+  no code change, no firmware change and no configuration change that can fix
+  section 2. Further code auditing on this question is a dead end - it has been
+  done line by line and it is clean.
+
+
+5. THEORIES THAT ARE NOW DEAD - DO NOT RE-OPEN THESE
+--------------------------------------------------------------------------------
+  1. "The left pair is weak / dead / needs a higher duty."  FALSE. RUN A: turns
+     cleanly at duty 60 with no kick. RUN C: still does not turn at duty 80.
+  2. "A direction input wire is broken (GPIO10 -> IN3)."  FALSE - RUN A proves
+     that exact polarity works. (This theory was raised and killed the same day.)
+  3. "The channel-to-side mapping is a software bug."  FALSE. The crossing is
+     the operator's own wire choice at the module; the code drives the byte it
+     was told to drive, and the mapping is documented in section 1.
+  4. "One side's two motors are wired against each other."  FALSE - operator
+     confirms that when one side runs, BOTH wheels of that pair run, together.
+  5. "GPIO12 is a strapping pin so the left enable is weak."  FALSE, backwards:
+     GPIO12 drives channel A, which is the channel that ALWAYS wins. The losing
+     channel's enable is GPIO8, an ordinary pin.
+  6. "The 100/20 run proved both channels can run together."  FALSE. Duty 20 is
+     below the measured ~60 stiction floor, so that second channel never did any
+     mechanical work. It is not evidence either way.
+  7. "The two bridges taking starting current in the same instant is the cause,
+     so stagger the starts."  NOT SUPPORTED ANY MORE. The staggered-start feature
+     was added on 2026-10-26 on the belief that "which pair loses depends on the
+     direction of travel". Today's runs falsify that: the loser is always the
+     same side, in both directions. Also, in RUN B and RUN C the second pair was
+     additionally handed a forced full-duty 100 kick the instant it joined (both
+     visible on the wire log), and it still did not turn. Staggering is inert
+     against this fault.
+  8. "A 5V jumper on ENA/ENB fights the ESP32 and drags the logic rail."  FALSE -
+     both 5V header pins are bare, no EN jumper installed.
+  9. "The chassis is fighting itself because the two sides go opposite ways."
+     FALSE on a stand: the wheels are unloaded, so drivetrain opposition cannot
+     hold a wheel still. (Direction alignment is still its own open item, but it
+     is a DIFFERENT fault from a wheel that does not start.)
+ 10. "The ESP32 refuses two live channels."  FALSE. The firmware accepted
+     (-100,-100) for 395 frames with chip-refused=0, and both unequal runs here.
+ 11. "The Pi's ramp/reset is pinning a duty at 6."  Measured false: RUN A/B/C
+     all reached and held the requested duty.
+
+
+6. WHAT IS LEFT - THREE HARDWARE CANDIDATES, IN ORDER OF LIKELIHOOD
+--------------------------------------------------------------------------------
+  C1. THE L298N MODULE CANNOT SUPPLY THE REQUIRED CURRENT (most likely).
+      An L298N is rated about 2 A per channel ABSOLUTE MAXIMUM, roughly 1 A
+      continuous without a serious heatsink, and both halves share one die and
+      one thermal path. Four gear motors want 1.5-2 A EACH when they start or
+      stall. Two channels loaded at once is simply past what this part can do,
+      and the marginally weaker half of the die is the one that drops out first -
+      which would be the same half every time, exactly as observed. It also
+      explains the one (-100,-100) chip reset as a package-level trip.
+      CHECK: feel the heatsink after a few runs (hot = strong support), then the
+      cold re-test in section 7. FINAL PROOF: substitute a known-good module.
+
+  C2. A HIGH-RESISTANCE SHARED NODE - the module's GND plane, the VS terminal,
+      the screw clamp, or the common return that both sides share. The channel
+      with the better path hogs the bus and the other one never gets its voltage.
+      CHECK: meter DC volts at the module's VS and GND SCREWS (not at the pack)
+      while a both-channel hold is running, and check every screw clamp for a
+      genuinely metal-to-metal bite. A sag on VS with two channels live, and no
+      sag with one, is this fault.
+
+  C3. A DAMAGED CHANNEL B POWER STAGE inside the L298N - carries its own current
+      alone, collapses as soon as the chip is also conducting channel A's
+      current. Indistinguishable from C1 from outside; both are fixed by the same
+      action (replace / upgrade the driver).
+
+  STILL UNEXPLAINED AFTER C1-C3, and worth one look while the cover is off:
+    - the load-only SONAR_FAULT (one of the four sonars reading invalid only
+      while the motors run). The firmware stops ALL motion if any one of the four
+      sonars is invalid, so this alone can kill a run. If the sonars' 5 V supply
+      shares the module's regulator or a thin rail, C1/C2 explains it too.
+      Please confirm: what exactly feeds the sonar 5 V, and is it the module's
+      5 V output or the Pi's?
+    - the battery is not sensed at all (BATTERY None mV, GPIO9 divider
+      disconnected). Until that divider is re-dimensioned for 12.6 V and metered
+      BEFORE it touches the pin, no low-voltage protection exists in software.
+      The operator's meter is the only battery protection on this robot.
+
+
+7. WHAT TO DO, IN ORDER - ALL MANUAL, NO CODE
+--------------------------------------------------------------------------------
+  STEP 1 (free, 15 minutes, do this first): THERMAL COLD TEST.
+      Let the module sit with the cover off for 10-15 minutes. Report whether the
+      heatsink is HOT / WARM / COLD. Then re-run the equal-duty forward hold ONCE
+      (the command is in section 8).
+        - both sides turn while cold, and fail again once warm  -> C1 confirmed,
+          go to STEP 3.
+        - still only the PHYSICAL RIGHT side while stone cold   -> not thermal,
+          go to STEP 2.
+
+  STEP 2 (multimeter, 2 minutes):  POWER-PATH VOLTAGES DURING A LOADED HOLD.
+      PACK OFF while attaching the leads, then power up and start the hold, then
+      read. Meter DC volts at the module:
+        (a) VS to GND,                     <- is the motor supply sagging?
+        (b) OUT3 to OUT4,                  <- is channel B actually delivering?
+        (c) OUT1 to OUT2,                  <- the winning side, for comparison
+      Interpretation:
+        ~0 V on OUT3/OUT4 while the software asked for duty 80  -> the module is
+          not delivering on channel B (C1/C3) -> replace the driver.
+        Full voltage on OUT3/OUT4 with the wheels sitting still -> the fault is
+          downstream of the module on that side: its leads, its connectors, or
+          the shared return (C2).
+        VS sagging hard only when both channels are live         -> C2 / supply
+          capacity, not the chip.
+      NOTE: read (a) at the module's own screws. A reading taken at the pack
+      hides a bad clamp or a thin wire in between.
+
+  STEP 3 (the fix, if C1 or C3):  STOP DRIVING FOUR MOTORS FROM ONE L298N.
+      Recommended, in order of preference:
+        - 2x BTS7960 (32 A) modules, one per side. Keeps the existing idea of
+          "one enable PWM + direction lines per side", but note BTS7960 uses
+          R/C+ and R/C- inputs instead of IN1/IN2, so the ESP32 needs one wire
+          per direction line still - no firmware change, only the pin map in
+          configs/hardware.yaml and the generated firmware header.
+        - or one quality dual 20-30 A driver with per-channel current rating
+          above 2x the motors' stall current.
+        - a spare L298N is worth having for STEP 1/2 diagnosis, but it is NOT the
+          long-term fix: it is at or under spec for this chassis.
+      Whichever is fitted, the pack must be fused, and the module's GND, the
+      ESP32's GND and the pack's negative must all be bonded at ONE point.
+
+  STEP 4 (independent of the above, and needed before any free-running drive):
+      - the four sonars need > 15 cm clear on ALL FOUR faces before any hold,
+        and > 25-30 cm in the commanded direction, because the firmware stops the
+        whole board if any single sonar is invalid or at/below 15 cm.
+      - the battery sense divider must be rebuilt for 12.6 V and metered before
+        it is connected to GPIO9, then battery.protect_motion can go back to true.
+      - direction alignment (which way the robot actually points when it drives)
+        is a separate open item. Do not attempt it by rotating one pair's two
+        leads - that flips that side's polarity and makes future diagnosis
+        impossible. If wires must move, move whole bundles between OUT pairs.
+
+
+8. HOW TO RE-RUN THESE TESTS (exact commands, on the Pi)
+--------------------------------------------------------------------------------
+  Scripts already installed on the board under /home/krptech/bench/ :
+    chrightfwd_bench.sh    - RUN A  (physical LEFT pair alone, byte +60)
+    bothuneq8060_bench.sh  - RUN B + RUN C in sequence (80/60 then 60/80)
+    bothstag60_bench.sh    - the equal-duty 60/60 forward hold (STEP 1 uses this)
+  Each one: reads the live sonar/e-stop state first and REFUSES to move if the
+  geometry is illegal, stops the shresth-robot service, commands motion through
+  the normal safety chain for 6 s, restarts the service, and prints the config
+  checksum before and after so an accidental setting change is visible.
+
+  The underlying command, for reference:
+    ROBOT_MODE=hardware-test PIEBOT_UART_PORT=/dev/esp32 \
+      venv/bin/python scripts/bench_drive_hold.py \
+      --channel both --linear-mps 0.6 --hold-s 6      # equal 60/60 forward
+    ROBOT_MODE=hardware-test PIEBOT_UART_PORT=/dev/esp32 \
+      venv/bin/python scripts/bench_drive_hold.py \
+      --channel right --wheel-duty 60 --hold-s 6      # physical LEFT alone
+
+  REMINDERS for whoever runs it:
+    - wheels off the ground, someone watching all four wheels, per side.
+    - the service owns /dev/esp32 exclusively; the script stops it first.
+    - opening the port resets the ESP32, so a run started within ~3 s of the
+      service stopping is void, not a failure.
+    - "approved=0" or "vetoed=N with chip-refused=0" means the Pi refused, which
+      tells you nothing about the hardware. Only a run with approved > 0 counts.
+
+
+9. CURRENT STATE OF THE ROBOT (so the scope is clear)
+--------------------------------------------------------------------------------
+  WORKING, MEASURED: vision, object naming through the running service, voice
+  input and spoken output, the safety gate, the watchdog, the e-stop path, the
+  ESP32 link, sonar reporting, and single-side motion in both directions.
+  NOT WORKING: a straight drive command, because only one of the two sides moves.
+  The robot therefore cannot navigate under its own power today. This is a
+  hardware fault in the motor power path (section 6), not a software fault, and
+  section 7 is the manual path to closing it.
+
+  Full evidence trail: docs/HARDWARE_BASELINE.md (sections dated 2026-10-21
+  through 2026-10-29 23:30 IST), and the per-run logs under
+  /home/krptech/bench/ named *-20261029-*.log.
+================================================================================
+
+================================================================================
+AMENDMENT - 2026-10-29 23:55 IST - added after the operator's report that the
+pre-2026-10-21 wiring used to run BOTH sides at once. This changes section 6.
+================================================================================
+
+THE OPERATOR'S RECOLLECTION IS CORROBORATED BY THIS PROJECT'S OWN LOG.
+
+Before 2026-10-21 ~15:20 IST the sides were wired the OTHER way round
+(PHYSICAL LEFT on OUT1/OUT2, PHYSICAL RIGHT on OUT3/OUT4), with
+l298n.right_reversed: true live. In that state a full-duty straight command was
+held on the wire for 104-392 frames at chassis (-100,-100) / wire (-100,+100),
+and the operator's report of what the wheels did was:
+
+      "bro stil left back motor not ran"
+
+That sentence is worth reading carefully, because it says two things at once:
+  (a) BOTH SIDES MOVED at the same time, at full duty, on both bridges.
+  (b) Exactly ONE WHEEL sat still - the rear-left - while its own front-left
+      wheel, on the SAME OUT node pair, was turning.
+
+CONSEQUENCE 1 - section 6's leading candidate C1 is now WEAKENED, probably wrong.
+  If the L298N could not conduct two loaded channels at once, it could not have
+  driven both sides at (-100,-100) in that earlier wiring. The operator's own
+  judgement - "the L298N is fine" - is supported by this record. C1 and C3 (both
+  "the module is at its limit / damaged") drop below C2.
+
+CONSEQUENCE 2 - a per-WHEEL fault on a shared node pair has exactly one normal
+  explanation, and this project already worked it out on 2026-10-21:
+      OUT1/OUT2 (and OUT3/OUT4) are ONE electrical node pair each, so software
+      cannot address one wheel of a side. If the front wheel of a side turns and
+      its rear wheel does not, the break is in that rear wheel's OWN conductor,
+      or in its TERMINATION AT THE SCREW. A terminal screw that must clamp TWO
+      conductors grips the one on the pressure path and can leave the other one
+      sitting against the metal without being caught.
+  That is a fault in the LEFT side's wiring, not in the module and not in the Pi.
+
+CONSEQUENCE 3 - THE TIMELINE POINTS AT THE CLAMPS. The per-wheel fault (rear-left
+  dead, rest alive) existed BEFORE the crossing. The all-side-dead-under-load
+  fault exists AFTER the crossing. The crossing was performed by undoing and
+  re-tightening exactly those terminal screws. A re-terminated conductor that is
+  only partly caught is the one change to this machine that both eras agree on,
+  and a high-resistance joint in the LEFT branch explains today's result without
+  needing a second fault: alone, the LEFT branch passes its own current; with the
+  other branch also drawing and the shared supply sagging slightly, the branch
+  with the extra joint resistance is the one that loses its voltage.
+
+REVISED RANKING OF MANUAL CHECKS (replaces section 6's order):
+  1st  RE-TERMINATE THE LEFT SIDE. Pack OFF. At OUT3 and OUT4, unscrew, strip
+       fresh ends, and re-fit BOTH of that side's conductors so each is genuinely
+       caught under the clamp - then do the same for the rear-left motor's own
+       leads and its connector. Same for the RIGHT side while you are there. This
+       changes no mapping, no polarity and no config, and it is the only action
+       that both eras of evidence point at.
+  2nd  IF UNCHANGED, THE BUNDLE SWAP TEST (the operator's own proposal). Move the
+       two motor bundles back to their original OUT pairs (LEFT -> OUT1/OUT2,
+       RIGHT -> OUT3/OUT4). WARNING: that wiring needs l298n.right_reversed: true
+       restored, or one side drives backward against its partner. That is a
+       one-line config change on the Pi and the software side will do it - it does
+       not need a reflash. Then re-run the 60/60 hold.
+         - the dead side MOVES to the other physical side -> the fault follows the
+           module channel -> the L298N really is the problem, replace it.
+         - the dead side STAYS physical LEFT -> the module is exonerated and the
+           fault is that side's own conductors/joints.
+  DO NOT  swap OUT1<->OUT2 and OUT3<->OUT4. That reverses BOTH sides' direction
+       sense at the terminals, which is the electrical equivalent of negating both
+       duty bytes. It cannot wake a side that is not being powered, and it would
+       destroy the direction alignment that the current wiring has. If a direction
+       fix is ever needed, it is the left_reversed / right_reversed flags, which
+       exist for exactly that and are reversible in seconds.
+
+STILL TRUE FROM SECTION 4: none of this is fixable in code, and the software has
+been proven to put both duties on the wire. The amendment only changes WHICH
+hardware component is most likely at fault - from the driver IC to the terminal
+connections on the left side.
+================================================================================

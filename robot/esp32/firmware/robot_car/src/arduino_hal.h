@@ -21,6 +21,8 @@ public:
 
     void motorSet(const MotorOut& out) override;
     void motorBrakeAll() override;
+    void motorDisableAll() override;
+    void delayMs(u32 ms) override;
 
     u16 readBatteryAdc() override;
     i16 measureSonarOnce(u8 index, u32 max_wait_us) override;

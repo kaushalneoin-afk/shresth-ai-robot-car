@@ -42,18 +42,21 @@ class RobotApplication:
         config = self.config or load_robot_config()
         config.mode = (explicit_mode or config.mode).lower()
 
-        # Single source of truth: explicit > $ROBOT_MODE > config > dev.
+        hardware_config = self.hardware_config or load_hardware_config()
+
+        # Single source of truth: explicit > $ROBOT_MODE > config > dev. The
+        # hardware config is read first because `auto` has to probe the very node
+        # the factory gates on, not a path guessed here.
         import os
 
+        uart = hardware_config.controller.uart_port
         if explicit_mode:
-            mode = resolve_mode(explicit_mode)
+            mode = resolve_mode(explicit_mode, esp32_path=uart)
         elif os.environ.get("ROBOT_MODE"):
-            mode = resolve_mode(None)
+            mode = resolve_mode(None, esp32_path=uart)
         else:
-            mode = resolve_mode(config.mode)
+            mode = resolve_mode(config.mode, esp32_path=uart)
         config.mode = mode.value
-
-        hardware_config = self.hardware_config or load_hardware_config()
 
         setup_logging(config.logging)
         self.mode = mode

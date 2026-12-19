@@ -1,0 +1,144 @@
+# Canonical everyday things the robot may name, one per line:
+#
+#     canonical | alias, alias, alias
+#
+# The aliases are not decoration. A zero-shot encoder puts "headphones" and
+# "earphones" in different places in its embedding space, and the frame decides
+# which one is nearest, so the same object gets named inconsistently. Averaging
+# the alias embeddings into one vector per thing makes the answer stable AND
+# gives the spoken word a single, sane form. The aliases are never spoken; only
+# the canonical name is.
+#
+# Nothing here is trained by us: every vector is produced by an already-trained
+# open-source model on the development host, and the file is the input to
+# scripts/widevocab_prototypes.py.
+box | box, carton, package, cardboard box, parcel
+book | book, hardcover book, paperback book, textbook
+pen | pen, ballpoint pen, fountain pen, ink pen
+pencil | pencil, colored pencil, crayon
+notebook | notebook, notepad, diary, writing pad
+paper | paper, sheet of paper, document, page
+phone | phone, mobile phone, cellphone, smartphone, android phone
+charger | charger, phone charger, power adapter, charging brick, adapter
+cable | cable, charging cable, usb cable, wire
+power bank | power bank, portable charger, external battery
+headphones | headphones, earphones, earbuds, headset, buds
+laptop | laptop, notebook computer, macbook, open laptop
+tablet | tablet, ipad, tablet computer
+keyboard | keyboard, computer keyboard, numeric keypad
+mouse | mouse, computer mouse
+monitor | monitor, computer screen, display
+television | television, tv, tv screen
+remote | remote, remote control, tv remote
+camera | camera, dslr camera, photo camera, action camera
+watch | watch, wristwatch, smartwatch, digital watch
+clock | clock, alarm clock, wall clock, table clock
+speaker | speaker, bluetooth speaker, stereo
+microphone | microphone, mic
+bag | bag, handbag, purse, tote bag, shoulder bag
+backpack | backpack, rucksack, school bag
+suitcase | suitcase, luggage, travel bag, trolley bag
+shopping bag | shopping bag, cover, carry bag, plastic bag
+key | key, keys, house key, car key, keychain
+lock | lock, padlock, door lock, combination lock, hasp
+scissors | scissors, shears, cutting scissors
+ruler | ruler, scale, measuring scale, straightedge
+eraser | eraser, rubber, pencil eraser
+sharpener | sharpener, pencil sharpener
+stapler | stapler, stapler machine
+tape | tape, cellophane tape, adhesive tape, duct tape
+glue | glue, adhesive, fevicol, glue bottle
+bottle | bottle, water bottle, plastic bottle, pet bottle
+thermos | thermos, flask, water bottle steel, vacuum flask
+cup | cup, tea cup, coffee cup
+mug | mug, coffee mug, tea mug
+glass | glass, drinking glass, tumbler
+plate | plate, dish, dinner plate, thali
+bowl | bowl, mixing bowl, soup bowl
+spoon | spoon, tea spoon, tablespoon
+fork | fork
+knife | knife, table knife, butter knife
+chopsticks | chopsticks, skewers
+straw | straw, drinking straw
+tiffin | tiffin box, lunch box, food container, dabba
+kettle | kettle, electric kettle, tea kettle
+cooking pot | cooking pot, vessel, kadai, saucepan
+frying pan | frying pan, skillet, tawa
+cutting board | cutting board, chopping board, chaaku board
+sponge | sponge, dish sponge, scrubber
+detergent | detergent, washing powder, dish soap liquid
+soap | soap, bar of soap, handwash, liquid soap
+brush | brush, paint brush, hair brush, shoe brush
+comb | comb, hair comb
+toothbrush | toothbrush
+toothpaste | toothpaste
+towel | towel, hand towel, bath towel, napkin
+tissue | tissue, tissue paper, handkerchief, wipes
+mirror | mirror, hand mirror
+slipper | slipper, slippers, flip flop
+shoe | shoe, shoes, sneaker, running shoe
+sandal | sandal, chappal, floaters
+sock | sock, socks, pair of socks
+shirt | shirt, t shirt, polo shirt
+trouser | trouser, pants, jeans, track pants
+short | shorts, gym shorts
+jacket | jacket, coat, hoodie, sweater
+saree | saree, sari, indian drape
+dress | dress, gown, frock
+cap | cap, hat, baseball cap, topi
+glove | glove, gloves, winter gloves
+umbrella | umbrella
+sunglasses | sunglasses, shades, goggles
+glasses | glasses, spectacle, reading glasses, eye glasses
+wallet | wallet, card holder, money pouch
+money | money, cash, rupee note, currency, coins
+id card | id card, card, pan card, debit card, credit card
+chair | chair, seat, stool, sofa
+table | table, desk, dining table, study table
+bed | bed, cot, mattress
+pillow | pillow, cushion
+blanket | blanket, quilt, comforter, razai
+curtain | curtain, curtains, drape
+wardrobe | wardrobe, cupboard, almirah, closet
+drawer | drawer, desk drawer
+shelf | shelf, rack, bookshelf
+lamp | lamp, table lamp, bedside lamp
+bulb | bulb, led bulb, light bulb
+torch | torch, flashlight, hand torch
+fan | fan, table fan, ceiling fan
+switch | switch, light switch, switchboard
+socket | socket, power socket, extension box, plug point
+heater | heater, room heater, geyser
+air conditioner | air conditioner, ac, cooler
+refrigerator | refrigerator, fridge
+microwave | microwave, microwave oven
+washing machine | washing machine, washer
+water cooler | water cooler, water purifier, dispenser
+dustbin | dustbin, trash bin, garbage bin, dustbin cover
+broom | broom, jhaadu, brush for floor
+mop | mop, floor mop, cleaning mop
+bucket | bucket, plastic bucket, mugging bucket
+toy | toy, teddy bear, doll, action figure
+ball | ball, cricket ball, football, tennis ball
+balloon | balloon
+cricket bat | cricket bat, bat, sports equipment
+flower | flower, bouquet, rose, marigold
+plant | plant, potted plant, houseplant, tulsi
+medicine | medicine, pill, capsule, syrups, medication
+bandage | bandage, plaster, band aid, crepe
+thermometer | thermometer
+mask | mask, face mask, surgical mask
+candle | candle, diya, lamp oil candle
+lighter | lighter, matchbox, match
+packet | packet, snack packet, chips packet, biscuit packet
+biscuit | biscuit, cookies, Marie, parle
+chocolate | chocolate, candy, sweet
+apple | apple
+banana | banana
+orange | orange
+mango | mango
+bread | bread, pav, sandwich bread
+egg | egg, boiled egg
+milk | milk, milk packet, carton of milk
+rice | rice, cooked rice
+food | meal, plate of food, home cooked food

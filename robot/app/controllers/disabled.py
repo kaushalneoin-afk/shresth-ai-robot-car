@@ -23,6 +23,7 @@ from app.controllers.interfaces import (
     NavigationController,
     UltrasonicController,
 )
+from app.core.command_arbiter import CommandPriority
 from app.diagnostics.battery import BatteryHealth
 from app.hardware.base import BatteryMonitor as BatteryBackend
 from app.hardware.base import UltrasonicScan
@@ -73,7 +74,11 @@ class DisabledMotorController(MotorController):
         return None
 
     def set_velocity(self, target: LinearAngular,
-                     ctx: SafetyContext | None = None) -> GateDecision:
+                     ctx: SafetyContext | None = None, dt: float = 0.1,
+                     *, source: str = "operator",
+                     priority: CommandPriority = CommandPriority.MOVE) -> GateDecision:
+        # `source`/`priority` are accepted so the surface matches every other
+        # MotorController; there is no gate to arbitrate for.
         decision = GateDecision(
             approved=False,
             command=MotorCommand.stop(source="vision-only"),
@@ -125,7 +130,7 @@ class DisabledEsp32Controller(Esp32Controller):
     def heartbeat_ok(self) -> bool:
         return False
 
-    def read_battery_mv(self) -> int:
+    def read_battery_mv(self) -> int | None:
         raise RuntimeError(f"no ESP32 link. {MOTION_DISABLED_REASON}")
 
     def read_sonar(self) -> dict:

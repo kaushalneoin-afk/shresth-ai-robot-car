@@ -71,7 +71,7 @@ class TestConfig:
 
     def test_hardware_config_loads(self) -> None:
         hardware = load_hardware_config()
-        assert hardware.controller.l298n.ena.pin > 0
+        assert hardware.controller.motor_driver.left.en.pin > 0
         assert len(hardware.controller.ultrasonic) == 4
         assert hardware.camera.width > 0
 

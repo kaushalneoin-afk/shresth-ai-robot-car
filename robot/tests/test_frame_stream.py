@@ -84,6 +84,57 @@ def test_capture_once_stores_one_latest_frame_per_role():
     assert pipeline.open_calls == 0  # capture never opens
 
 
+class TestFrameObservers:
+    """A model that must outlive one question is fed from the loop that already runs.
+
+    The finger tier needs a memory of the empty bench to cut a hand out of a frame,
+    and paying for extra captures to build it would be heat the operator never
+    asked for - so it registers here instead of polling.
+    """
+
+    def test_an_observer_sees_every_frame_of_its_role(self) -> None:
+        stream, _ = _stream()
+        seen: list[tuple[str, bool]] = []
+        stream.add_observer(
+            lambda array, simulated: seen.append(("ground" in array, simulated)),
+            role="ground",
+        )
+
+        stream.capture_once()
+
+        assert seen == [(True, True)]
+
+    def test_an_observer_that_raises_does_not_stop_the_camera(self) -> None:
+        stream, _ = _stream()
+
+        def explode(array, *, simulated):
+            raise ValueError("the model is broken")
+
+        stream.add_observer(explode, role="ground")
+        stream.capture_once()
+
+        # The camera's own error field stays clean: a broken model is not a dead
+        # sensor, and must never be reported as one (AGENTS.md rule 2).
+        assert stream.latest("ground") is not None
+        assert stream.status()["last_error"] == ""
+        assert "broken" in stream.status()["observer_error"]
+        assert stream.status()["observers"] == 1
+
+    def test_removal_stops_the_calls(self) -> None:
+        stream, _ = _stream()
+        calls: list[str] = []
+
+        def watch(array, *, simulated):
+            calls.append(array)
+
+        stream.add_observer(watch)
+        stream.capture_once()
+        stream.remove_observer(watch)
+        stream.capture_once()
+
+        assert len(calls) == 2  # both roles, one call each, before removal
+
+
 def test_a_dead_role_never_borrows_the_other_roles_frame():
     stream, _ = _stream()
     stream.pipeline.channels["ground"] = FakeChannel("ground", delivers=False)

@@ -24,6 +24,15 @@ from enum import IntEnum, IntFlag
 SYNC_BYTES = (0xAA, 0x55)
 MAX_PAYLOAD = 60
 
+# The label order every SONAR_RESP byte position maps to, shared by the
+# parser, the simulator's encoder and the ultrasonic backend.
+SONAR_LABELS = ("front_left", "front_center", "front_right", "rear")
+
+# BATTERY_RESP sentinel: the firmware has no usable pack reading (not sampled
+# yet, or the GPIO9 divider is out of its physical window). It is deliberately
+# not 0 mV, because 0 mV is also what a pack tied to GND reads.
+BATTERY_UNAVAILABLE_MV = 0xFFFF
+
 
 class FrameType(IntEnum):
     PING = 0x01
@@ -67,6 +76,7 @@ class DiagCommand(IntEnum):
     STATS = 0x03
     WATCHDOG_CFG = 0x04
     SELF_TEST = 0x05
+    SONAR_DIAG = 0x06
 
 
 class ProtocolError(ValueError):
@@ -145,30 +155,57 @@ def build_battery_poll() -> bytes:
     return b""
 
 
-def parse_battery(payload: bytes) -> int:
+def parse_battery(payload: bytes) -> int | None:
+    """Decode a BATTERY_RESP. Returns mV, or None when the chip says unavailable.
+
+    The firmware sends `BATTERY_UNAVAILABLE_MV` (0xFFFF) whenever the ADC has no
+    plausible sample — the GPIO9 divider on this bench is disconnected, so the
+    pin floats and reads full-scale. 65535 mV is not a low battery and is not a
+    charged battery; it is "not measured", and only the sentinel makes that
+    distinction survive the wire.
+    """
     if len(payload) != 2:
         raise ProtocolError("BATTERY_RESP payload must be 2 bytes (mV u16)")
     (voltage_mv,) = struct.unpack("<H", payload)
-    return voltage_mv
+    return None if voltage_mv == BATTERY_UNAVAILABLE_MV else voltage_mv
 
 
 def build_sonar_all(interval_us: int = 60_000) -> bytes:
     return struct.pack("<H", int(interval_us))
 
 
+def sonar_validity(payload: bytes) -> dict[str, bool]:
+    """Per-beam validity exactly as the firmware's trailing u8 bitmap states it.
+
+    This is the half of SONAR_RESP that the distance dict cannot express: a
+    channel whose bit is clear is a FAULT, and the operator needs the label of
+    the dead one (front_right at trig 18 / echo 5), not just "some sonar is
+    unhappy".
+    """
+    if len(payload) != 9:
+        raise ProtocolError("SONAR_RESP payload must be 9 bytes")
+    raw = struct.unpack("<HHHHB", payload)
+    bitmap = raw[4]
+    return {label: bool(bitmap & (1 << index)) and raw[index] != 0xFFFF
+            for index, label in enumerate(SONAR_LABELS)}
+
+
 def parse_sonar(payload: bytes) -> dict:
     """SONAR_RESP: 4x u16 (cm, 0xFFFF = out of range) + 1x u8 validity bitset.
 
     Label order: front_left, front_center, front_right, rear.
+
+    A number only becomes a clearance when BOTH halves of the frame agree the
+    echo exists: the u16 is not 0xFFFF AND its bit is set. The bitmap used to be
+    parsed and dropped here, which meant the Pi could trust a stale distance the
+    firmware had already marked invalid - and the firmware holds the motors on
+    that same bitmap, so the two halves of one contract disagreed about whether
+    the way was clear.
     """
-    if len(payload) != 9:
-        raise ProtocolError("SONAR_RESP payload must be 9 bytes")
-    dists = struct.unpack("<HHHHB", payload)
-    labels = ("front_left", "front_center", "front_right", "rear")
-    result: dict[str, float | None] = {}
-    for label, raw in zip(labels, dists[:4], strict=False):
-        result[label] = None if raw == 0xFFFF else float(raw)
-    return result
+    validity = sonar_validity(payload)
+    raw = struct.unpack("<HHHHB", payload)
+    return {label: (float(raw[index]) if validity[label] else None)
+            for index, label in enumerate(SONAR_LABELS)}
 
 
 # --------------------------------------------------------------------------- #

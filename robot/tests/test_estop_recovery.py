@@ -248,7 +248,7 @@ class TestSocketAcceptsRecovery:
 
         board = StatusBoard()
         server = StatusServer(board, "/tmp/does-not-matter.sock")
-        for payload in (b'{"cmd": "drive"}', b'{"cmd": "motor"}',
+        for payload in (b'{"cmd": "dance"}', b'{"cmd": "motor"}',
                         b'{"cmd": "set_velocity"}', b'not json'):
             server._handle_line(payload)
         assert board.commands == []

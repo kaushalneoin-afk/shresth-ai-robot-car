@@ -16,6 +16,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 
 from app.ai.intent import UserIntent
+from app.core.command_arbiter import CommandArbiter, CommandPriority
 from app.diagnostics.battery import BatteryHealth
 from app.diagnostics.health_monitor import HealthReport
 from app.hardware.base import UltrasonicScan
@@ -49,11 +50,33 @@ class MotorController(Controller):
 
     Velocity (m/s + rad/s) -> deterministic controller -> safety gate ->
     ESP32. There is deliberately no raw-duty or GPIO escape from this layer.
+
+    All movement commands route through the CommandArbiter (when set) before
+    reaching the safety gate, ensuring central command arbitration.
     """
+
+    command_arbiter: CommandArbiter | None = None
+    """Optional command arbiter. When set, all movement commands route through
+    it before reaching the safety gate."""
+
+    def set_command_arbiter(self, arbiter: CommandArbiter | None) -> None:
+        """Attach (or detach) the central command arbiter.
+
+        Declared on the interface so every mode - including the disabled
+        controller in vision-only - can be wired by the runtime without the
+        caller having to know which implementation it holds.
+        """
+        self.command_arbiter = arbiter
+
+    def complete_active_command(self, source: str | None = None) -> None:
+        """Release the arbitration lease held for `source` (all sources when
+        None). A controller with no arbiter has nothing to release."""
+        return None
 
     @abstractmethod
     def set_velocity(
-        self, target: LinearAngular, ctx: SafetyContext | None = None
+        self, target: LinearAngular, ctx: SafetyContext | None = None, dt: float = 0.1,
+        *, source: str = "operator", priority: CommandPriority = CommandPriority.MOVE,
     ) -> GateDecision:
         raise NotImplementedError
 
@@ -204,7 +227,8 @@ class Esp32Controller(Controller):
         raise NotImplementedError
 
     @abstractmethod
-    def read_battery_mv(self) -> int:
+    def read_battery_mv(self) -> int | None:
+        """Pack voltage in mV, or None when the ESP32 reports it unmeasurable."""
         raise NotImplementedError
 
     @abstractmethod
@@ -245,6 +269,28 @@ class NavigationController(Controller):
     ) -> NavResult:
         """Run one navigation decision cycle (velocity intent via gates)."""
         raise NotImplementedError
+
+    def has_route(self) -> bool:
+        """Whether an ordered route is loaded and still worth stepping.
+
+        The runtime asks this before every patrol cycle so a robot with no
+        mission does not spend its serial budget scanning four sonars for a
+        decision it will not drive. Default False: a controller that cannot say
+        is a controller that must not be stepped.
+        """
+        return False
+
+    def route_configured(self) -> bool:
+        """Whether the loaded route is the operator's own map, in metres somebody
+        measured.
+
+        Default False for the same reason `has_route` defaults False: unknown
+        provenance must not be driven. The planner ships placeholder waypoint
+        coordinates that are SIMULATED, and both route loaders - the voice
+        mission path and the AI agent's tool - can hand them over, so the runtime
+        asks this before it steps and unloads a route it cannot vouch for.
+        """
+        return False
 
 
 class MissionController(Controller):

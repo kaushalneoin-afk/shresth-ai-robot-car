@@ -21,7 +21,8 @@ enum class MotorDir : u8 { STOP = 0, FWD = 1, REV = 2 };
 constexpr i16 SONAR_TIMEOUT = -1;  // no echo received within the window
 constexpr i16 SONAR_NOT_SCHEDULED = -2;  // no measurement in flight
 
-// One safe %duty 0..100 command for a single L298N channel ("L" or "R").
+// One safe %duty 0..100 command for a single BTS7960 module ("L" or "R").
+// Intent only: motor_levels.h maps it onto enable/RPWM/LPWM line states.
 struct MotorOut {
     char channel;
     int duty0_100;
@@ -40,9 +41,18 @@ public:
     virtual int readUartByte() = 0;
     virtual void writeUartByte(u8 byte) = 0;
 
-    // L298N channel command. duty0_100 is ALWAYS in 0..100 already.
+    // BTS7960 module command. duty0_100 is ALWAYS in 0..100 already.
     virtual void motorSet(const MotorOut& out) = 0;
     virtual void motorBrakeAll() = 0;
+
+    // Take both modules' enables low. This is the only action that releases a
+    // latched over-temperature shutdown, and the boot state before any command
+    // has been decoded.
+    virtual void motorDisableAll() = 0;
+
+    // Blocking wait in milliseconds. Present so the latch-clear pulse is
+    // testable; the host harness counts it without spending the time.
+    virtual void delayMs(u32 ms) = 0;
 
     // Battery ADC, raw units (ESP32: 12-bit 0..4095).
     virtual u16 readBatteryAdc() = 0;

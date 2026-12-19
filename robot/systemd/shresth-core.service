@@ -1,0 +1,61 @@
+[Unit]
+# SHRESTH AI CORE — Central Software Platform
+#
+# Single systemd unit that owns the entire SHRESTH AI robot software stack.
+# Replaces shresth-robot.service, shresth-vision.service, and shresth-kiosk.service.
+#
+# The central supervisor starts in this unit and owns the lifecycle of every
+# module (voice, vision, drive, motor, navigation, AI, STT, TTS, camera, audio,
+# sensors, safety, diagnostics). Modules never start themselves.
+#
+# Boot sequence:
+#   1. shresth-core.service starts (after shresth-boot.service)
+#   2. shresth-boot-splash.sh displays the logo on the framebuffer
+#   3. Supervisor initializes all modules in dependency order
+#   4. Main UI (kiosk) becomes available fullscreen
+#   5. Normal Raspberry Pi desktop is NEVER shown
+#
+Description=SHRESTH AI CORE — Central Robot Software Platform
+Documentation=file:///home/krptech/piebot/docs/HARDWARE_BASELINE.md
+After=network-online.target sound.target shresth-boot.service plymouth-quit-wait.service
+Wants=network-online.target
+Requires=shresth-boot.service
+
+# No ConditionPathExists — this unit must always start; the program decides
+# which mode (hardware-test vs vision-only) based on whether /dev/esp32 exists.
+# Having both shresth-robot.service and shresth-vision.service enabled once
+# left a reboot with no brain at all — see the measured journal evidence in
+# shresth-robot.service. This single unit replaces both.
+
+[Service]
+Type=simple
+User=krptech
+WorkingDirectory=/home/krptech/piebot
+Environment=PYTHONPATH=/home/krptech/piebot
+# Mode: auto (resolved at startup by app.core.modes.resolve_mode)
+#   hardware-test → /dev/esp32 present → full robot with drive
+#   vision-only   → /dev/esp32 absent  → perception only, no drive
+Environment=ROBOT_MODE=auto
+# Pinned to the udev symlink for the Espressif VID:PID 303a:1001
+Environment=PIEBOT_UART_PORT=/dev/esp32
+# Runtime directory for the status socket (read by the kiosk/UI)
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+# Enable the AI/LLM agent (set to false to run without a model)
+Environment=PIEBOT_LLM_ENABLED=true
+# Boot splash is shown by shresth-boot-splash.service before this unit
+# The main application starts in fullscreen kiosk mode
+ExecStart=/usr/bin/python3 -m app.main --core --fullscreen
+# Restart on failure with bounded backoff
+Restart=on-failure
+RestartSec=5
+StartLimitBurst=10
+StartLimitIntervalSec=60
+StandardOutput=journal
+StandardError=journal
+# The supervisor owns all child processes; no separate child services
+KillMode=control-group
+# Timeout for graceful shutdown
+TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target

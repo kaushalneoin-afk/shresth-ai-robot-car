@@ -49,8 +49,16 @@ inline u8 crc8_byte(u8 value) {
     return crc8(&value, 1);
 }
 
-// Encode one frame into out (bounded by MAX_FRAME_WIRE). Returns byte count.
-constexpr int MAX_FRAME_WIRE = 64;
+// Encode one frame into out. MAX_FRAME_WIRE is the exact worst-case wire size
+// and MUST be derived from MAX_PAYLOAD, not written as a round number: the
+// frame is SYNC1 SYNC2 type seq len payload crc, so the overhead is 6 bytes.
+// It used to read `= 64`, which is 60+4 and therefore 2 bytes short of 60+6.
+// Every caller sizes its buffer from this constant (`u8 wire[MAX_FRAME_WIRE]`
+// in RobotBrain::emit), so any reply with a payload of 59 or more bytes - a
+// SELF_TEST line, a long PINS line - wrote past the end of a stack array, on
+// the Pi's host harness AND on the chip. Found by the host tests going down
+// with an access violation the moment the SELF_TEST line grew past that limit.
+constexpr int MAX_FRAME_WIRE = MAX_PAYLOAD + 6;
 int encode_frame(FrameType type, u8 seq, const u8* payload, u8 payload_len,
                  u8* out);
 

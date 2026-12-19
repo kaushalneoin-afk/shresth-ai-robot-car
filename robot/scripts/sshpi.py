@@ -5,11 +5,10 @@ Designed for inspection and deployment from the Windows dev host.
 
 Usage:
     python scripts/sshpi.py "hostname && uname -a"
-    PI_SSH_HOST=10.61.7.245 PI_SSH_USER=krptech python scripts/sshpi.py <cmd>
+    PI_SSH_HOST=shresth-pi.local PI_SSH_USER=pi python scripts/sshpi.py <cmd>
 
-Uses plumbed credentials from PI_SSH_HOST / PI_SSH_USER / PI_SSH_PASS env vars
-or sensible defaults. Overrides use a local, gitignored credentials file if
-present (see scripts/README). No credentials are hardcoded in the repo.
+Uses credentials from PI_SSH_HOST / PI_SSH_USER / PI_SSH_PASS env vars.
+No credentials or private network addresses are hardcoded in the repository.
 """
 
 from __future__ import annotations
@@ -26,8 +25,8 @@ def _resolve(env_name: str, default: str = "") -> str:
 
 
 def build_client() -> paramiko.SSHClient:
-    host = _resolve("PI_SSH_HOST", "10.172.42.245")
-    user = _resolve("PI_SSH_USER", "krptech")
+    host = _resolve("PI_SSH_HOST", "shresth-pi.local")
+    user = _resolve("PI_SSH_USER", "pi")
     password = _resolve("PI_SSH_PASS")
     port = int(_resolve("PI_SSH_PORT", "22"))
     banner_timeout = int(_resolve("PI_SSH_BANNER_TIMEOUT", "40"))

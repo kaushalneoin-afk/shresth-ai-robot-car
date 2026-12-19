@@ -136,16 +136,17 @@ void RobotBrain::applySafety(u32 now) {
             break;
     }
 
+    u8 stop_cm = FW_ZERO_DUTY_STOP_CM;
+    if (last_cmd_dir_ == CmdDir::FORWARD && (driver_.left() > 0 || driver_.right() > 0)) {
+        stop_cm = FW_MOTION_STOP_CM;
+    }
+
     for (u8 i = start_idx; i < end_idx; ++i) {
         if (!sonar_.everValid(i)) {
             obstacle_stop_ = true;  // unproven sensor in the direction's arc
             break;
         }
-        if (sonar_.stale(i, uptime_ms_, SonarManager::SONAR_STALE_MAX_AGE_MS)) {
-            obstacle_stop_ = true;  // stale sensor: once-valid now silent
-            break;
-        }
-        if (sonar_.valid(i) && sonar_.latest(i) <= FW_OBSTACLE_STOP_CM) {
+        if (sonar_.valid(i) && sonar_.latest(i) <= stop_cm) {
             obstacle_stop_ = true;
             break;
         }
@@ -312,46 +313,38 @@ void RobotBrain::handleFrame(const Frame& frame) {
             bool new_dir_blocked = false;
             if (!brake) {
                 if (new_dir == CmdDir::FORWARD) {
+                    u8 stop_cm = (left > 0 || right > 0) ? FW_MOTION_STOP_CM : FW_ZERO_DUTY_STOP_CM;
                     // Depends on front_left(0), front_center(1), front_right(2)
                     for (u8 i = 0; i < 3; ++i) {
                         if (!sonar_.everValid(i)) {
                             new_dir_blocked = true;  // unproven sensor -> block
                             break;
                         }
-                        if (sonar_.stale(i, uptime_ms_, SonarManager::SONAR_STALE_MAX_AGE_MS)) {
-                            new_dir_blocked = true;  // once-valid now silent
-                            break;
-                        }
-                        if (sonar_.valid(i) && sonar_.latest(i) <= FW_OBSTACLE_STOP_CM) {
+                        if (sonar_.valid(i) && sonar_.latest(i) <= stop_cm) {
                             new_dir_blocked = true;  // valid but too close
                             break;
                         }
                     }
                 } else if (new_dir == CmdDir::REVERSE) {
+                    u8 stop_cm = (left < 0 || right < 0) ? FW_MOTION_STOP_CM : FW_ZERO_DUTY_STOP_CM;
                     // Depends on rear(3) only
                     if (!sonar_.everValid(3)) {
                         new_dir_blocked = true;  // never reverse on unknown rear
-                    } else if (sonar_.stale(3, uptime_ms_, SonarManager::SONAR_STALE_MAX_AGE_MS)) {
-                        new_dir_blocked = true;  // once-valid now silent
-                    } else if (sonar_.valid(3) && sonar_.latest(3) <= FW_OBSTACLE_STOP_CM) {
+                    } else if (sonar_.valid(3) && sonar_.latest(3) <= stop_cm) {
                         new_dir_blocked = true;
                     }
                 } else if (new_dir == CmdDir::TURN_LEFT) {
                     // Depends on front_right(2) - right wheels move toward front_right
                     if (!sonar_.everValid(2)) {
                         new_dir_blocked = true;
-                    } else if (sonar_.stale(2, uptime_ms_, SonarManager::SONAR_STALE_MAX_AGE_MS)) {
-                        new_dir_blocked = true;  // once-valid now silent
-                    } else if (sonar_.valid(2) && sonar_.latest(2) <= FW_OBSTACLE_STOP_CM) {
+                    } else if (sonar_.valid(2) && sonar_.latest(2) <= FW_ZERO_DUTY_STOP_CM) {
                         new_dir_blocked = true;
                     }
                 } else if (new_dir == CmdDir::TURN_RIGHT) {
                     // Depends on front_left(0) - left wheels move toward front_left
                     if (!sonar_.everValid(0)) {
                         new_dir_blocked = true;
-                    } else if (sonar_.stale(0, uptime_ms_, SonarManager::SONAR_STALE_MAX_AGE_MS)) {
-                        new_dir_blocked = true;  // once-valid now silent
-                    } else if (sonar_.valid(0) && sonar_.latest(0) <= FW_OBSTACLE_STOP_CM) {
+                    } else if (sonar_.valid(0) && sonar_.latest(0) <= FW_ZERO_DUTY_STOP_CM) {
                         new_dir_blocked = true;
                     }
                 }

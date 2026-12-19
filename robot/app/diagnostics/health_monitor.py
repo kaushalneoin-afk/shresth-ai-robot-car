@@ -85,7 +85,9 @@ class HealthMonitor:
         """Read + classify the battery, labelling it simulated when applicable."""
         cfg: BatteryConfig = self.config.battery
         mv = self.battery.read_mv()
-        sample = BatterySample.classify(mv, cfg.low_voltage_mv, cfg.critical_voltage_mv)
+        sample = BatterySample.classify(mv, cfg.low_voltage_mv, cfg.critical_voltage_mv,
+                                        plausible_min_mv=cfg.plausible_min_mv,
+                                        plausible_max_mv=cfg.plausible_max_mv)
         sample.simulated = self.simulated
         if self.bus is not None:
             self.bus.publish(

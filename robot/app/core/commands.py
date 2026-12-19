@@ -21,6 +21,7 @@ from app.safety.models import GateDecision, LinearAngular
 
 class CommandKind(str, Enum):
     MOVE = "move"
+    FORWARD_SIDE = "forward-side"
     STOP = "stop"
     ESTOP = "estop"
     MISSION = "mission"
@@ -54,6 +55,15 @@ class RobotCommand:
             {"linear_mps": linear_mps, "angular_rps": angular_rps},
             **kwargs,
         )
+
+    @classmethod
+    def forward_side(
+        cls, side: str, enabled: bool = True, speed_mps: float | None = None, **kwargs
+    ) -> RobotCommand:
+        payload: dict[str, Any] = {"side": side, "enabled": enabled}
+        if speed_mps is not None:
+            payload["speed_mps"] = speed_mps
+        return cls(CommandKind.FORWARD_SIDE, payload, **kwargs)
 
     @classmethod
     def stop(cls, **kwargs) -> RobotCommand:
@@ -98,6 +108,7 @@ class CommandValidator:
     def __init__(self, config: RobotConfig) -> None:
         self.motion = config.motion
         self.commands = config.commands
+        self.calibration = config.calibration
 
     # -- motion ----------------------------------------------------------- #
 
@@ -126,13 +137,74 @@ class CommandValidator:
             )
         return LinearAngular(linear_mps=linear_mps, angular_rps=angular_rps)
 
+    def resolve_move_target(self, payload: dict) -> LinearAngular:
+        """The velocity a MOVE asks for, from a number or from a spoken word.
+
+        Numeric requests keep their exact values and are refused over limits.
+        Named forward uses the configured speed, backward is bounded by the
+        reverse ceiling, and left/right are yaw-limited forward arcs. Every
+        resolved target still passes through `validate_velocity`.
+        """
+        if "linear_mps" in payload or "angular_rps" in payload:
+            return self.validate_velocity(
+                float(payload.get("linear_mps", 0.0)),
+                float(payload.get("angular_rps", 0.0)),
+            )
+        direction = str(payload.get("direction", "")).strip().lower()
+        if direction == "forward":
+            return self.validate_velocity(self.commands.move_speed_mps, 0.0)
+        if direction == "backward":
+            speed = min(self.commands.move_speed_mps, self.motion.max_reverse_speed_mps)
+            return self.validate_velocity(-speed, 0.0)
+        if direction in ("left", "right"):
+            speed = min(
+                self.commands.move_speed_mps,
+                self.motion.max_forward_speed_mps,
+                self.max_angular_rps() * self.calibration.track_width_m,
+            )
+            # Left uses the RIGHT pair; right uses the LEFT pair (forward arcs).
+            angular = speed / self.calibration.track_width_m
+            if direction == "right":
+                angular = -angular
+            return self.validate_velocity(speed / 2.0, angular)
+        raise CommandValidationError(
+            "move requires 'linear_mps'/'angular_rps' or a 'direction' of "
+            "forward|backward|left|right"
+        )
+
+    def resolve_forward_side(self, payload: dict) -> tuple[str, float]:
+        side = str(payload.get("side", "")).strip().lower()
+        if side not in ("left", "right"):
+            raise CommandValidationError("forward-side requires side left|right")
+        enabled = payload.get("enabled", True)
+        if not isinstance(enabled, bool):
+            raise CommandValidationError("forward-side enabled must be a boolean")
+        # A single moving side must fit the yaw limit as well as the forward limit.
+        default_speed = min(
+            self.commands.move_speed_mps,
+            self.motion.max_forward_speed_mps,
+            self.max_angular_rps() * self.calibration.track_width_m,
+        )
+        speed = payload.get("speed_mps", default_speed)
+        if isinstance(speed, bool):
+            raise CommandValidationError("forward-side speed must be a finite number")
+        try:
+            speed = float(speed)
+        except (TypeError, ValueError) as exc:
+            raise CommandValidationError("forward-side speed must be a finite number") from exc
+        if not math.isfinite(speed) or speed < 0:
+            raise CommandValidationError("forward-side speed must be finite and non-negative")
+        if speed > self.motion.max_forward_speed_mps:
+            raise CommandValidationError("forward-side speed exceeds forward limit")
+        return side, speed if enabled else 0.0
+
     # -- generic ---------------------------------------------------------- #
 
     def resolve_timeout(self, command: RobotCommand) -> float:
         """`timeout_s=0` gets the kind-appropriate default from config."""
         if command.timeout_s > 0:
             return command.timeout_s
-        if command.kind is CommandKind.MOVE:
+        if command.kind in (CommandKind.MOVE, CommandKind.FORWARD_SIDE):
             return self.commands.move_timeout_s
         if command.kind is CommandKind.ESTOP:
             return self.commands.estop_ack_timeout_s
@@ -143,9 +215,9 @@ class CommandValidator:
         if command.kind not in CommandKind:
             raise CommandValidationError(f"unknown command kind: {command.kind!r}")
         if command.kind is CommandKind.MOVE:
-            linear = command.payload.get("linear_mps", 0.0)
-            angular = command.payload.get("angular_rps", 0.0)
-            self.validate_velocity(float(linear), float(angular))
+            self.resolve_move_target(command.payload)
+        elif command.kind is CommandKind.FORWARD_SIDE:
+            self.resolve_forward_side(command.payload)
         return RobotCommand(
             kind=command.kind,
             payload=dict(command.payload),

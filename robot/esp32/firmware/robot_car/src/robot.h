@@ -2,7 +2,7 @@
 //
 // Responsibilities (all of phase-2):
 //   - frame decode/encode + CRC, command/transaction-id echo in replies
-//   - L298N differential drive (clamped [-100,100], brake override)
+//   - BTS7960 drive, one module per side (clamped [-100,100], brake override)
 //   - Pi heartbeat watchdog: motors refuse to run unless a heartbeat is live
 //   - latched e-stop (frame or physical button) until RESET
 //   - obstacle e-stop (level-based) from sequential sonar readings
@@ -26,8 +26,36 @@
 
 namespace pie {
 
+// 2.2.0: BATTERY_RESP gained the FW_BATTERY_UNAVAILABLE_MV sentinel, and
+// MAX_FRAME_WIRE is derived from MAX_PAYLOAD - it was 64, two bytes short of the
+// 66 a full payload needs, so any DIAG reply of 59 payload bytes or more wrote
+// past emit()'s stack buffer. This note used to also claim the motor PWM
+// frequency and resolution were now set explicitly: that change was reverted on
+// the bench the same week, because analogWriteResolution() on a timer that
+// cannot hold the requested frequency left the wheels still while every frame
+// was ACKed. analogWrite() runs on the Arduino core's 1000 Hz / 8-bit defaults,
+// and arduino_hal.cpp explains why nothing touches them. Measured on the board
+// 2026-10-18: the chip answering `diag INFO` was 2.0.0 while this file said
+// 2.1.0, so the version here is only evidence once it has actually been flashed.
+// 2.3.0: SF_SONAR_FAULT changed from "a beam is not echoing right now" to "a
+// beam has NEVER echoed since boot". An HC-SR04 with nothing in front of it
+// times out exactly like one with a cut echo wire, so the old rule held every
+// motor frame - and the Pi NACKed every drive - whenever a beam pointed past its
+// 400 cm ceiling, which is the normal state of a robot in an open room. The
+// obstacle hold, the 0xFFFF on the wire and the per-channel validity bitmap are
+// all unchanged: the board still never publishes an invented distance, and a
+// channel that has not proven itself is still refused.
+// 2.4.0: the L298N went off this chassis and two BTS7960 modules went on, one
+// per side. The motor lines are now left/right enable, RPWM and LPWM (see
+// `diag PINS`, and motor_levels.h for the table), the duty rides the direction
+// input instead of the enable, STOP+brake finally means a held bridge rather
+// than the EN=0 coast it used to be, both enables are driven low before they are
+// outputs and again in setup(), and every start is preceded by an enable-low
+// pulse because over-temperature on this chip latches until the enable is
+// cycled. Nothing about the wire protocol, the watchdog, the obstacle hold or
+// the sonar rules changed.
 constexpr u8 FW_VERSION_MAJOR = 2;
-constexpr u8 FW_VERSION_MINOR = 1;
+constexpr u8 FW_VERSION_MINOR = 4;
 constexpr u8 FW_VERSION_PATCH = 0;
 
 class RobotBrain {
@@ -78,6 +106,11 @@ private:
     bool obstacle_stop_ = false;
     bool sonar_fault_ = false;
     u8 tx_seq_ = 0;
+
+    // Last commanded motion direction for direction-aware obstacle stop.
+    // Set on every accepted MOTOR frame (non-brake).
+    enum class CmdDir : u8 { NONE = 0, FORWARD = 1, REVERSE = 2, TURN_LEFT = 3, TURN_RIGHT = 4 };
+    CmdDir last_cmd_dir_ = CmdDir::NONE;
 };
 
 }  // namespace pie

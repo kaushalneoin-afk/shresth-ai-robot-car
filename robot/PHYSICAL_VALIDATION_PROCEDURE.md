@@ -30,7 +30,7 @@ T18: Display/touch [PHYSICAL] - EXPECTED: Display responsive
 T19: Battery monitoring [PHYSICAL] - EXPECTED: Voltage reading
 T20: ESP32 heartbeat failure [PHYSICAL] - EXPECTED: System detects loss
 T21: Obstacle emergency stop [PHYSICAL] - EXPECTED: Stops on obstacle
-T22: Dashboard emergency stop [PHYSICAL] - EXPECTED: E-stop from dashboard works
+T22: Kiosk touchscreen emergency stop [PHYSICAL] - EXPECTED: E-stop from the one UI halts the motors
 T23: AI command safety gate [PHYSICAL] - EXPECTED: AI commands gated by safety
 T24: Manual driving [PHYSICAL] - EXPECTED: Manual control works
 T25: Slow autonomous movement [PHYSICAL] - EXPECTED: Safe autonomous motion

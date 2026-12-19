@@ -1,6 +1,6 @@
 """Structured perception data types for the vision subsystem.
 
-The output contract for downstream layers (navigation / missions / dashboard):
+The output contract for downstream layers (navigation / missions / the kiosk):
 ```python
 {
     "objects": [...],            # every detection this frame
@@ -58,7 +58,7 @@ class FrameHealth:
 
 @dataclass
 class PerceptionReport:
-    """Structured output for navigation/mission/dashboard layers."""
+    """Structured output for the navigation, mission and kiosk layers."""
 
     objects: list[Detection] = field(default_factory=list)
     obstacles: list[Detection] = field(default_factory=list)

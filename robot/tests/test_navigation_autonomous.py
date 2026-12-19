@@ -46,7 +46,8 @@ class FakeMotor:
         self.approve = approve
         self.state = GateState.ARMED
 
-    def set_velocity(self, target: LinearAngular, ctx=None) -> GateDecision:  # noqa: ARG002
+    def set_velocity(self, target: LinearAngular, ctx=None, dt: float = 0.1, *,
+                     source: str = "operator", priority=None) -> GateDecision:  # noqa: ARG002
         self.commands.append(target)
         if not self.approve:
             return GateDecision(False, MotorCommand.stop(source="test"), "veto", self.state)

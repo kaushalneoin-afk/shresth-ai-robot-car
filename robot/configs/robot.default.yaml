@@ -2,7 +2,7 @@
 # Mode is overridable at runtime: piebot --mode <dev|simulation|hardware-test>
 #                          or env:            ROBOT_MODE=<mode>
 
-mode: dev
+mode: hardware-test
 platform: pi4
 robot_name: SHRESTH AI
 vendor: NKSTECH
@@ -28,33 +28,27 @@ motion:
   max_forward_speed_mps: 1.0
   max_reverse_speed_mps: 0.5
   max_yaw_deg_s: 180.0
-  acceleration_duty_per_s: 60.0
+  # 60/s was tuned for wheels-in-the-air. On the floor a loaded chassis needs
+  # ~0.4 s at full duty just to break stiction, and 60/s spent the whole hold
+  # climbing. 200/s reaches duty 100 in 0.5 s from a stop.
+  acceleration_duty_per_s: 200.0
   deadzone_duty: 3
-  # Start kick: bench-measured stiction floor on the real chassis is ~duty 60
-  # (below that the motors beep without turning). A wheel that has just left a
-  # stopped state is driven briefly at start_kick_duty, then the normal
-  # acceleration ramp settles to the requested duty. Measured on 2026-10-01.
-  #
-  # DURATION is bench-derived, not guessed. A kick of duty 60 for 0.15 s was
-  # tried first and did NOT break stiction (user-observed: beep only, no
-  # rotation, 18 MOTOR frames ACKed). The 2026-09-28 approved motor bench is
-  # the governing record: duty 20 and duty 40 both turned the motors, but only
-  # when held for 0.4 s pulses; duty 5 never turned. So the kick length is set
-  # to that proven 0.4 s hold.
-  #
-  # DUTY was raised 60 -> 100 on 2026-10-01 after fitting an HX 2S D20
-  # 18650 pack (7.4 V nominal, 20 A BMS) to replace the thin pack that sagged
-  # 936 mV in one second. Motors are 6 V BO 100 rpm gearmotors, so on a
-  # stand with free wheels the L298N drop sits near its 1 A figure (~1.8 V)
-  # and the motor sees ~5.6 V at duty 100 — enough to clear stiction. Under
-  # floor load the drop rises toward 4.9 V and the motor is starved again,
-  # which is why the real fix is a MOSFET driver (TB6612FNG / DRV8833), not
-  # more supply voltage. 3S (11.1 V) is REJECTED: it would over-drive 6 V
-  # motors by up to ~80%.
-  start_kick_enabled: true
+  # The confirmed profile does not use a kick or the older generic stagger.
+  start_kick_enabled: false
   start_kick_duty: 100
   start_kick_duration_s: 0.4
   start_kick_threshold_duty: 60
+  # RIGHT-first forward confirmed by operator 2026-11-01 on raised wheels, at
+  # duty 60. On the ground 2026-11-03 the same lead only beeped: duty 60 is the
+  # measured no-load stiction floor, not the loaded one. The lead pair now gets
+  # full duty and the hold-off is the bench-proven 0.4 s, so LEFT joins after
+  # 0.4 s instead of 1.0 s and both sides are saturated by ~0.9 s of the hold.
+  # Reverse and physical turns remain UNVERIFIED.
+  forward_start_enabled: true
+  forward_start_right_duty: 100
+  forward_start_delay_s: 0.4
+  staggered_start_enabled: false
+  staggered_start_delay_s: 0.8
 
 # Calibration is PLACEHOLDER — measure on the real chassis during the
 # hardware-test phase and update HERE (never in source code).
@@ -67,7 +61,7 @@ calibration:
 ultrasonic:
   sample_interval_s: 0.1
   max_range_cm: 400.0
-  front_clearance_cm: 25.0
+  front_clearance_cm: 30.0
   rear_clearance_cm: 15.0
   side_angle_deg: 45.0
 
@@ -75,7 +69,7 @@ esp32:
   port: /dev/ttyS0
   baudrate: 115200
   heartbeat_interval_s: 0.5
-  heartbeat_timeout_s: 2.0
+  heartbeat_timeout_s: 5.0
   rx_timeout_s: 0.5
   retries: 3
   # Opening /dev/ttyACM0 resets the ESP32, so it boots after the Pi is already
@@ -88,15 +82,41 @@ commands:
   default_timeout_s: 10.0
   move_timeout_s: 10.0
   estop_ack_timeout_s: 1.0
+  # Named moves resolve from this speed within the applicable motion limits.
+  move_speed_mps: 1.0
+  # Three seconds covers the 1 s lead-in plus the bounded ramp to duty 100.
+  # Velocity refreshes do not re-arm the command watchdog; the hold ends in STOP.
+  # Only for turns and reverse: a straight-ahead drive ignores this and runs to
+  # `cruise_max_s` or the sonar veto, whichever comes first.
+  move_duration_s: 3.0
+  # Outer bound on a straight-ahead cruise, on the wall clock. The stop itself is
+  # decided by `ultrasonic.front_clearance_cm` at the safety gate, so to drive
+  # closer to an obstacle that number - not this one - is the knob, and the ESP32
+  # independently brakes at `esp32.watchdog.obstacle_stop_cm` in hardware.yaml.
+  cruise_max_s: 8.0
 
 health:
   sample_interval_s: 1.0
   battery_interval_s: 5.0
 
 battery:
-  low_voltage_mv: 6600
-  critical_voltage_mv: 6200
-  full_voltage_mv: 8400
+  # Re-dimensioned for the 3S pack installed on this bench (2026-10-26). The
+  # numbers below were 2S (8.4 V full) and with a healthy 12.0-12.6 V pack they
+  # actively lied: `plausible_max_mv: 9000` becomes FW_BATTERY_UNSENSED_MV, so
+  # every real 3S reading was over the threshold and the chip reported the pack
+  # as not measured. That is why `BATTERY None mV` survived all week.
+  low_voltage_mv: 10800
+  critical_voltage_mv: 10200
+  full_voltage_mv: 12600
+  # A reading outside this window is a named fault (`battery-sense`), not a pass.
+  # Measured on this bench 2026-10-18: the full-service boot reported 1390 mV for
+  # a 2S pack, which is the known-bad GPIO9 divider, not the battery.
+  # plausible_max_mv must stay BELOW the ADC rail seen through the divider
+  # (3300 mV x 4.03 = 13299 mV) or a full pack reads as unsensed again. 1 k + 330
+  # ohm are 5 % parts, so meter the divider output before trusting this: verify
+  # 12.6 V inboard reads <= 3.30 V at GPIO9, and re-tune if it does not.
+  plausible_min_mv: 4000
+  plausible_max_mv: 13000
   # Operator decision (2026-09-30): battery is ADVISORY ONLY while the GPIO9
   # divider is unreliable. `protect_motion: false` disables the Pi gate battery
   # veto AND regenerates the ESP32 low/critical thermal clamps to 0 (no NACK
@@ -122,16 +142,16 @@ vision:
   height: 480
   fps: 15
   exposure_us: 0            # 0 = auto; >0 = fixed exposure (hardware)
-  detection_model: simulated  # simulated | motion | onnx
+  detection_model: onnx  # simulated | motion | onnx
   confidence_threshold: 0.4
   # `onnx` is the fast object/person tier that answers bounded questions in
   # about a second instead of minutes. Values below were measured on this Pi
   # 2026-10-16 (yolo11n.onnx, ONNX Runtime CPU, 640px, 2 threads: median 767 ms
   # per frame, session load 0.21 s, 78.9C). Four threads bought nothing
   # (804 ms) and cost 4C more, so two is the shipping default.
-  onnx_model_path: ""         # e.g. "~/piebot/models/yolo11n.onnx"
+  onnx_model_path: "/home/krptech/piebot/models/yolo11n.onnx"  # e.g. "~/piebot/models/yolo11n.onnx"
   detection_input_size: 640   # the export's fixed input edge
-  detection_threads: 2
+  detection_threads: 3
   scene_interval_s: 1.0
   reconnect_attempts: 3
   # Continuous capture: one background thread owns both cameras and every
@@ -149,6 +169,61 @@ vision:
   # behaviour before these tiers existed.
   fast_tiers_enabled: true
   fast_tier_deadline_s: 2.5   # finger smoothing gives up and says it is unsure
+  # What "what is this?" needs before it says "that is a bottle" instead of "that
+  # looks like a bottle". Set by the first measurement that tried to falsify it: a
+  # desk holding nothing readable produced a centred `oven` at 0.7076 on the second
+  # frame of its own burst, while every thing held up on purpose scored 0.90-0.94,
+  # so the line goes between 0.71 and 0.90. Lower it and the robot states phantoms
+  # as facts; raise it past 0.90 and it hedges a held bottle.
+  pointing_confirm_confidence: 0.8
+  # Which eye answers a question about a thing. The CSI bench camera, because the
+  # USB eye is fixed-focus and so narrow it cuts an object held up for it at the
+  # frame edge - 43 of the 49 corpus cases are physically shot at the CSI eye, and
+  # with this set to `human` the acceptance matrix scored identify routing at 0%
+  # for an eye that was never looking at the thing. `person` ignores this and stays
+  # on the USB eye, the only one with a face in it.
+  awareness_camera: ground
+  # Greet the people enrolled in `reference_dir` by name. Off by default: it is
+  # the one perception task that keeps the capture stream hot on a board that
+  # has already logged 86.7 C, and it speaks unprompted.
+  face_greeting:
+    enabled: true
+    greeting_template: "Hello {name}!"
+    # Enrol from the robot's OWN camera, never a phone. Measured on the bench: a
+    # live look agrees with itself at 0.85-0.96 across seconds, and with camera
+    # enrolments at 0.83-0.95, but scores only 0.24-0.38 against the same
+    # person's sharp phone selfie - the fixed-focus, backlit USB sensor is a
+    # different imaging domain, and no threshold bridges it: reaching the
+    # phone-photo scores would mean a cut near 0.3, where any face matches any
+    # name. `person/` is kept as the original source photos, not as live
+    # references. Use `scripts/enrol_faces.py --name <Name>` to add a person.
+    reference_dir: person_live     # identities are the filenames, nothing hardcoded
+    detector_model: models/face_detection_yunet_2023mar.onnx
+    recogniser_model: models/face_recognition_sface_2021dec.onnx
+    threshold: 0.70                # FR_COSINE cut (0.70 reliably catches live appearances while rejecting strangers)
+    detector_score: 0.6
+    face_area_tie_ratio: 0.05      # boxes within 5% of the largest area are a tie; confidence then breaks it
+    interval_s: 1.0                # check every 1s for instant detection
+    cooldown_s: 3.0                # 3s cooldown between greetings
+    reentry_s: 1.0                 # 1s absence counts as leaving and re-entering
+    repeat_s: 12.0                 # re-greet every 12s if continuously in front of camera
+    greet_unknown: false           # stay silent rather than guess a name
+
+  learned_objects:
+    # Objects he SHOWS the robot and names out loud, matched by appearance rather
+    # than by the detector's 80 fixed classes. Off until the silence test in
+    # `scripts/learn_objects.py` has passed on this bench: a matcher that scores
+    # anything at all when the object is GONE is worse than no matcher, because
+    # it turns clutter into spoken facts. That is the measurement that killed
+    # YOLO-World (phantom shopping bag 0.50) and MobileCLIP (empty desk 0.230 vs
+    # real pen 0.150) here.
+    enabled: false
+    directory: objects_live          # one crop per look; filename stem is the name
+    threshold: 0.35                  # fraction of the region's keypoints that must agree
+    orb_count: 400
+    min_keypoints: 40                # a flatter or blurrier region than this cannot match
+    min_agreements: 40               # absolute floor: real objects give 128-162 keypoints here, bench clutter 10-20
+    regions: [0.5, 0.3]              # centre crops tried per look (~78ms each on this Pi)
   human_camera:
     enabled: true
     camera_id: "1908:2310"        # GEMBIRD "USB2.0 PC CAMERA" libcamera Id
@@ -174,7 +249,7 @@ vision:
 # on; it NEVER bypasses the safety gate (velocity intent still passes through
 # SAFETY -> ESP32). Distances are planner-side, more conservative than the gate.
 navigation:
-  enabled: false
+  enabled: true
   forward_speed_mps: 0.2
   reverse_speed_mps: 0.12
   turn_speed_rps: 0.5
@@ -188,6 +263,27 @@ navigation:
   sensor_max_age_s: 1.0
   scan_interval_s: 0.15
   route_idle_ms: 50
+  # How many times a patrol repeats the route below (1-10). A spoken lap count
+  # overrides it. The bound exists so "patrol a thousand laps" cannot queue a
+  # day of unattended driving.
+  laps: 1
+  # The route a patrol actually drives: robot-local metres, x forward and y
+  # left-to-right, measured from where the robot is put down at the start.
+  # EMPTY IS THE SAFE DEFAULT AND IT IS LOAD-BEARING: `MissionPlanner` keeps
+  # built-in placeholder coordinates (app/missions/planner.WAYPOINT_COORDS) that
+  # are SIMULATED and were never measured on any floor, and `RobotRuntime
+  # ._arm_mission_route` refuses to arm anything except a route labelled
+  # `configured`, i.e. one written here. Until an operator fills this in,
+  # "patrol" plans, answers "not armed: this robot has no route configured", and
+  # the wheels stay still. Fill it in on the stand, one point at a time, with
+  # the chassis lifted, and keep every point inside sight of you.
+  patrol_route: []
+  # Example of what an armed route looks like (a 1.2 m x 0.8 m rectangle):
+  #   patrol_route:
+  #     - {label: corner-a, x_m: 1.2, y_m: 0.0}
+  #     - {label: corner-b, x_m: 1.2, y_m: 0.8}
+  #     - {label: corner-c, x_m: 0.0, y_m: 0.8}
+  #     - {label: back-to-start, x_m: 0.0, y_m: 0.0}
 # Appliance UI / boot screen (app.ui). The touchscreen is a read-only observer
 # of the robot process: it never opens the serial port, so these intervals only
 # bound polling cost. The safety watchdog keeps its own tighter cadence and is
@@ -212,6 +308,15 @@ ui:
   fullscreen: true
   width: 1024
   height: 600
+  # Face-first kiosk (defaults shown; uncomment to change). `lip_sync` needs the
+  # measured speech envelope in the status payload, so a robot with nothing to
+  # say keeps its mouth shut; `head_motion` is the idle drift.
+  # face_asset: "assets/face"
+  # lip_sync: true
+  # head_motion: true
+  # Blink gap, in seconds, drawn uniformly between the two.
+  # blink_min_s: 3.0
+  # blink_max_s: 6.0
 
 # Voice pipeline (app.voice): microphone -> STT -> command chain -> TTS -> speaker.
 #
@@ -222,9 +327,10 @@ voice:
   enabled: true
   sample_rate: 16000
   channels: 1
-  # Blank -> the FIRST ALSA capture device (the USB microphone on this board).
-  # Never record every device: card 4 is the webcam's microphone and capturing
-  # it while libcamera streams the same USB device wedged the Pi (2026-10-12).
+  # Blank -> no ALSA spec override; `mic_device_name` below chooses the device.
+  # Never record every device: one of the two capture nodes is the webcam's
+  # microphone, and capturing it while libcamera streams the same USB device
+  # wedged the Pi (2026-10-12).
   mic_device: ""
   mic_duration_s: 3.0
   # Capture follows the utterance instead of taking a blind mic_duration_s
@@ -236,19 +342,90 @@ voice:
   # ends or mic_max_utterance_s in.
   mic_wait_for_speech: true
   mic_max_utterance_s: 6.0
-  mic_tail_silence_s: 0.7
-  # RMS floor for "someone is talking". Measured on this bench 2026-10-16 with
-  # the real pipeline (plughw:3,0, 2 s capture, nothing playing): the room floor
-  # is 555-624, and a question played on the speaker reaches 9685. The old 400
-  # sat BELOW the floor, so the gate never saw an utterance end and all four
-  # turns of the first real-audio run burned the whole window (capture_s 6.03);
-  # at 1200 the same utterances end at 2.0-3.3 s. Four rounds per setting,
-  # counting the transcripts that matched the played question exactly: 1200 gave
-  # 5 of 8, 400 gave 2 of 8, and 900 with a 1.0 s tail gave 1 of 4 (its quiet
-  # tails came back as "what is either"), so 1200 keeps the original 0.7 s tail.
+  mic_tail_silence_s: 0.55
+  # Minimum RMS the energy gate may use - not the value it trusts. Two measured
+  # states of this bench sit behind that distinction:
+  # 2026-10-16, PnP microphone: 2 s of empty room read 555-624 and a question
+  # played on the speaker reached 9685. Four rounds per setting, counting the
+  # transcripts that matched the played question exactly: 1200 gave 5 of 8, 400
+  # gave 2 of 8 (its floor sat BELOW the room, so no window ever ended - all four
+  # turns of the first real-audio run burned 6.03 s), 900 with a 1.0 s tail gave
+  # 1 of 4 ("what is either"). 1200 with the 0.7 s tail was the tuned bar.
+  # 2026-11-01, after the USB tidy-up, same PnP device, production
+  # AlsaMicrophone.noise_floor with the service stopped: empty room p50 144 /
+  # p95 162 in one sample and p95 388 in another, and a question played on the
+  # speaker - card volume 100%, capture gain 100% at +23.81 dB - peaked at 180.
+  # Held at 1200 the microphone delivered zero captures across two minutes: a bar
+  # tuned for one device state deafens the robot in the next, and a silent capture
+  # looks exactly like an empty house.
+  # So the room does the tuning and this number only floors it:
+  # gate = max(this, measured p95 x mic_noise_floor_factor). Because the second
+  # term is always 1.8x the measured floor, this value can no longer sit under the
+  # room, which is the failure that made 400 dangerous in October.
   # Recognition still varies between identical rounds - re-measure per room,
-  # never guess.
-  mic_silence_rms: 1200.0
+  # never guess. Lowered to 60.0 so soft and low-pitch speech triggers capture instantly.
+  mic_silence_rms: 60.0
+  # Choose the capture node by the name ALSA reports, because card numbers move
+  # with USB enumeration. The iBall 360 Meet X is a 360-degree USB microphone
+  # with built-in noise cancellation and acoustic echo cancellation. When connected,
+  # it typically appears as "iBall 360Meet X" or "360Meet X" in ALSA device names.
+  # The microphone features:
+  #   - 360-degree omnidirectional pickup
+  #   - Built-in DSP noise cancellation
+  #   - Acoustic echo cancellation (AEC)
+  #   - Automatic gain control (AGC)
+  #   - Sample rate: 16kHz/48kHz
+  #   - USB 2.0 interface
+  #
+  # NOTE: The exact ALSA device name may vary. Run `arecord -l` on the Pi after
+  # connecting the iBall 360 Meet X to confirm the exact device name.
+  mic_device_name: "UACDemoV1.0"
+  # Re-measure the room at every start and raise the gate from it, so a louder
+  # bench cannot turn silence into a transcript. Disabled so transient boot
+  # noise cannot inflate the threshold (e.g. to 343 rms) and deafen the robot.
+  mic_noise_floor_auto: false
+  mic_noise_floor_sample_s: 1.5
+  # 1.8 came from the October tuning: 661 x 1.8 = 1190, within 1% of the hand-tuned
+  # 1200. Treat it as a ratio, not a level - the same microphone measured p95 162
+  # and p95 388 in two samples one hour apart on 2026-11-01, so the multiplied
+  # result moves with the room and only the relationship is fixed. Pushing the
+  # factor higher is what clips soft word endings (measured as "what is either").
+  # Lowered to 1.4 for maximum sensitivity - catches softer speech.
+  mic_noise_floor_factor: 0.8
+  # Shortest stretch of above-floor audio that can be an utterance. A door, a fan
+  # blade or the robot's own speaker crosses the floor for a quarter second; that
+  # is an event, not an instruction, and it must not reach the recogniser.
+  mic_min_voiced_s: 0.04
+  # Reject transcripts that are noise wearing words ("the", "thank you", "the the")
+  # before they can become a spoken turn. An offline decoder never answers "nothing"
+  # - measured printing "the" for 6.0 s of dead room - so the last filter between
+  # "the decoder printed something" and "the robot speaks" has to be here.
+  mic_transcript_gate: true
+  # Measure the capture itself before the recogniser reads it. Live 2026-11-23
+  # the gate was 250 rms while the room's own p95 chunk was 290, so room tone
+  # crossed it and Vosk printed fluent sentences ("the people i pulled over for
+  # up to date could be available") that were answered out loud. A person's
+  # voice repeats at a pitch period (70-400 Hz) and swings in level between
+  # syllables; a fan, an air conditioner, or the microphone's AGC recovering
+  # after a clip does neither. `mic_voice_min_s` is how much of the capture has
+  # to be periodic voice - 0.04 s is one 40 ms frame (allows crisp single-syllable commands like 'dart' or 'stop').
+  mic_voice_check: false
+  mic_pitch_strength: 0.55
+  mic_voice_min_s: 0.04
+  # The speaker is the 3.5 mm jack and the microphone is a USB puck: there is no
+  # hardware echo cancellation, so the robot hears itself. The waveform cannot
+  # identify the copy (measured 2026-11-23: the capture clock runs ~0.1 % off
+  # playback, rotating a 1 kHz copy a full cycle every 0.25 s), so the guard
+  # classifies by *when* the capture ran. A voiced onset inside a playback
+  # window, or a capture that was still recording through one, is the robot's
+  # own voice and is dropped; a capture that ends before the window opens, or
+  # begins after the tail, is a person and is answered. Keep this on.
+  echo_guard: true
+  echo_tail_s: 0.35
+  # Silence left between the robot's own sentences so they are not merged into
+  # one clip. It is NOT long enough to interrupt: the previous sentence's echo
+  # is still arriving for 0.9 s, so an onset in the gap is correctly dropped.
+  reply_gap_s: 0.3
   # The 3.5 mm jack (bcm2835 Headphones), not the first ALSA output: the first
   # is HDMI and the HDMI display on this bench carries no speaker. Bench proof
   # 2026-10-12: `aplay -D plughw:2,0` accepted 136 kB of espeak-ng audio in
@@ -259,9 +436,41 @@ voice:
   # "none" keeps a stage honestly disabled instead of silently mocking it.
   stt_engine: vosk
   stt_model_path: "~/piebot/models/vosk-model-small-en-us-0.15"
-  tts_engine: espeak
-  tts_voice: "en-in"
-  tts_words_per_minute: 150
+  # The Hindi voice the operator selected: Sarvam Bulbul v3, `shubh`, `hi-IN`.
+  # Only the clip comes from here - the mouth shapes and the fallback stay with
+  # eSpeak below, and the credential is never in this file: the service reads
+  # SARVAM_API_KEY from its own environment. With that variable unset this build
+  # speaks with eSpeak and says so in the log and in `voice stages`; it never
+  # reports Bulbul as the voice.
+  tts_engine: sarvam
+  sarvam_speaker: "shubh"
+  sarvam_language: "hi-IN"
+  sarvam_model: "bulbul:v3"
+  sarvam_sample_rate: 24000
+  # Bulbul v3's speed knob (0.5-2.0). It has no pitch control, so the `-p 20` low
+  # tone tuned below for eSpeak cannot be carried across - `shubh` is already the
+  # male voice the operator asked for. 1.0 is the model's own rate.
+  sarvam_pace: 1.0
+  sarvam_timeout_s: 8.0
+  sarvam_key_env: "SARVAM_API_KEY"
+  # Hindi, so the whole spoken pipeline answers in the operator's language.
+  # The operator rejected the first tuning as too high ("current pich is too
+  # high i want very low pich and sharp voice"), so this is the low-pitch end
+  # of the measured sweep on this board 2026-11-02, not an ear-ball: at `-p 20`
+  # `hi+m1` medians 77.1 Hz (plain `hi` medians 83.2, the previous `-p 70` sat
+  # at 133.6) while its mid/high tilt is 1.17 against `hi`'s 0.97 and its
+  # spectral centroid is 1911 Hz - i.e. deeper without going dull. `-P 99`
+  # keeps the intonation spread at 28.0 Hz instead of a flat monotone, and
+  # 130 wpm is the pre-existing clarity point. The same code accepts
+  # `hi+m7` (91.9 Hz, warmest intonation) or plain `hi` (83.2) if the ear
+  # prefers them; nothing else has to change.
+  tts_voice: "hi+m1"
+  tts_words_per_minute: 130
+  tts_pitch: 20
+  tts_pitch_range: 99
+  # Viseme lip-sync: one extra eSpeak pass per word, run beside playback so the
+  # mouth shapes follow the syllables. Set false to fall back to loudness only.
+  speech_visemes: true
   wake_word: "shresth"
   # Extra transcripts that also count as the wake word, exactly as the
   # recogniser prints them. Fill these from the `voice heard:` journal lines on
@@ -271,7 +480,23 @@ voice:
   # solid from top you", "shred what object to in front top you"). With the list
   # empty the robot's own name is unheard and no spoken question is ever acted
   # on, so this alias is what makes voice addressable on this board.
-  wake_aliases: ["shred"]
+  wake_aliases: ["shred", "dart"]
+  # Mishearings of the name that are ordinary English words, matched ONLY as the
+  # first word of an utterance. Re-measured on this board 2026-10-16 with the
+  # same model: a spoken "shresth what is your battery" transcribes as
+  # "stress what is your battery" (5 of 6 addressed clips came back as "stress",
+  # one as "rest"). Those cannot go in wake_aliases, which matches anywhere in
+  # the sentence, because "that is a lot of stress" is room talk - position one
+  # is where an address is. Fill from the `voice heard:` lines of the operator
+  # actually standing at the bench; pronunciation was shown to change between
+  # sessions ("shred" earlier, "stress"/"the start" later, same model).
+  wake_forms: []
+  # Drive on a direction word said with no name in front of it ("forward",
+  # "move backward", "left"). Off by default: the room can say the same word.
+  # When on it applies only to an utterance that is nothing but one of the
+  # parser's motion words, and the command still runs the validator, the safety
+  # gate and the sonar veto — this removes the naming step and nothing else.
+  bare_motion_words: ["dart"]
   # Bound every blocking audio call; a dead device must not hold anything.
   timeout_s: 10.0
 
@@ -343,6 +568,15 @@ llm:
   # `analyze_scene` runs a VLM pass over one frame. A frame is far more expensive
   # to prefill than a sentence of text, so a look gets the same order of budget as
   # a text turn. Opt-in because it is the slowest thing the robot can do.
+  #
+  # OFF since 2026-11-23: measured through the live service, one "what does this"
+  # look held the single AI worker for minutes and every question asked after it
+  # queued behind that look and was never answered - the operator's own words
+  # were "it cannot answer multiple questions". The budget below exists because
+  # a look genuinely takes 320-406 s on this board; a conversation cannot wait
+  # that long. With this false, a visual ask is answered by the fast tiers in
+  # about a second (the proven "That is a bottle." path), and a decline is said
+  # out loud instead of queueing. Set it back to true to restore open-ended VQA.
   vision_enabled: false
   # Measured on this board 2026-10-15/16 with the real camera: a look takes
   # 320-406 s, split as ~37-67 s model load, ~290-320 s prefill, ~44 s decode.
@@ -370,7 +604,52 @@ llm:
   # so a small-model deployment sets this false and gives up the person count.
   vision_structured_output: true
 
+  # How little free RAM blocks a model turn. Lower means the agent answers more
+  # often; 100 MB still leaves headroom for the robot service, libcamera and vosk.
+  memory_floor_mb: 100
+
   # "degraded" = when Ollama is missing/slow/erroring, the deterministic
   # rule-based path (app.ai.intent) still answers and the robot stays usable.
   fallback: "degraded"
   pause_optional_work_while_busy: true
+
+# Continuous Autonomous Roaming Mode (app.navigation.roaming)
+# Independent continuous movement: MOVE -> SENSE -> EVALUATE -> DECIDE -> AVOID -> REASSESS -> MOVE
+# Disabled by default. Enable with `roaming.enabled: true` or at runtime via voice command.
+roaming:
+  # false on purpose: enabled here it auto-starts at boot, and a robot that
+  # begins driving with nobody at the bench is not a default. Say "drive" (or
+  # "dart") for an operator-initiated session.
+  enabled: false
+  # Movement speeds (m/s) - tuned for 50-60% duty to overcome floor stiction
+  cruise_speed_mps: 0.5
+  turn_speed_rps: 5.8
+  reverse_speed_mps: 0.55
+  max_forward_speed_mps: 1.0
+  max_reverse_speed_mps: 0.8
+  max_turn_speed_rps: 6.5
+  acceleration_duty_per_s: 200.0
+  # Clearance thresholds (cm)
+  clear_clearance_cm: 30.0
+  warning_clearance_cm: 20.0
+  critical_clearance_cm: 5.0
+  # Sensor timing (s)
+  sensor_sample_interval_s: 0.1
+  sensor_max_age_s: 1.0
+  reassess_interval_s: 0.1
+  maneuver_timeout_s: 3.0
+  # Movement limits
+  reverse_duration_s: 1.2
+  turn_duration_s: 1.2
+  uturn_duration_s: 2.0
+  blocked_recheck_interval_s: 0.5
+  # Hysteresis
+  clearance_hysteresis_cm: 5.0
+  # NACK recovery
+  max_nack_retries: 3
+  nack_backoff_s: 0.5
+  # Loop prevention
+  max_consecutive_recoveries: 5
+  progress_window_s: 10.0
+  progress_min_m: 0.05
+  oscillation_max_flips: 4

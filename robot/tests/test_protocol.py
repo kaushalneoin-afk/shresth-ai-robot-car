@@ -5,7 +5,9 @@ from __future__ import annotations
 import pytest
 
 from app.communication.protocol import (
+    BATTERY_UNAVAILABLE_MV,
     MAX_PAYLOAD,
+    SONAR_LABELS,
     DiagCommand,
     FrameType,
     ProtocolError,
@@ -25,6 +27,7 @@ from app.communication.protocol import (
     parse_motor,
     parse_sonar,
     parse_status,
+    sonar_validity,
 )
 
 
@@ -117,6 +120,15 @@ class TestBatterySonarCodec:
         for mv in (6200, 7800, 8400):
             assert parse_battery(struct.pack("<H", mv)) == mv
 
+    def test_the_unavailable_sentinel_is_not_a_voltage(self) -> None:
+        # 65535 mV would classify as a fully charged pack and pass every gate.
+        # The firmware sends it when the ADC has no plausible sample; the Pi must
+        # read that as "not measured".
+        import struct
+
+        assert parse_battery(struct.pack("<H", BATTERY_UNAVAILABLE_MV)) is None
+        assert BATTERY_UNAVAILABLE_MV == 0xFFFF
+
     def test_battery_poll_empty(self) -> None:
         assert build_battery_poll() == b""
 
@@ -132,7 +144,32 @@ class TestBatterySonarCodec:
         assert result["front_left"] == 12.0
         assert result["front_center"] is None  # out of range
         assert result["front_right"] == 240.0
-        assert result["rear"] == 5000.0
+        # Rear carries a number but its validity bit is CLEAR. The firmware
+        # publishes the last distance it ever saw and marks the channel invalid,
+        # and it is the invalid mark - not the number - that decides whether the
+        # Pi may treat that side as clear. Trusting the 5000 here is how a dead
+        # sensor becomes permission to reverse.
+        assert result["rear"] is None
+        assert sonar_validity(raw) == {
+            "front_left": True, "front_center": False,
+            "front_right": True, "rear": False,
+        }
+
+    def test_a_frame_with_every_bit_set_reports_every_distance(self) -> None:
+        import struct
+
+        raw = struct.pack("<HHHHB", 30, 45, 60, 120, 0b1111)
+        assert parse_sonar(raw) == {"front_left": 30.0, "front_center": 45.0,
+                                    "front_right": 60.0, "rear": 120.0}
+        assert all(sonar_validity(raw).values())
+
+    def test_no_bit_set_means_no_clearance(self) -> None:
+        """A frame of four numbers and no validity is four faults, not a clear room."""
+        import struct
+
+        raw = struct.pack("<HHHHB", 30, 45, 60, 120, 0b0000)
+        assert parse_sonar(raw) == dict.fromkeys(SONAR_LABELS)
+        assert not any(sonar_validity(raw).values())
 
     def test_parse_sonar_bad_length(self) -> None:
         with pytest.raises(ProtocolError):

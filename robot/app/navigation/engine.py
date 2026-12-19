@@ -20,6 +20,7 @@ import time
 from typing import TYPE_CHECKING, Any
 
 from app.config.models import NavigationConfig
+from app.core.command_arbiter import CommandPriority
 from app.hardware.base import UltrasonicScan
 from app.navigation.decider import choose_safe_intent, rear_blocked
 from app.navigation.map import build_sector_map
@@ -123,10 +124,16 @@ class NavigationEngine:
             or result.target.angular_rps != 0.0,
         )
         if not self._heartbeat_ok or not self._battery_ok:
-            decision = self.motor.set_velocity(LinearAngular(0.0, 0.0), ctx)
+            decision = self.motor.set_velocity(
+                LinearAngular(0.0, 0.0), ctx,
+                source="navigation", priority=CommandPriority.NAVIGATION,
+            )
             result.details["gate"] = decision.reason
             return result
-        decision: GateDecision = self.motor.set_velocity(result.target, ctx)
+        decision: GateDecision = self.motor.set_velocity(
+            result.target, ctx,
+            source="navigation", priority=CommandPriority.NAVIGATION,
+        )
         result.details["gate"] = decision.reason
         if not decision.approved:
             # Gate refused: never keep pushing the same blocked intent
@@ -272,7 +279,10 @@ class NavigationEngine:
             rear_clearance_cm=sm.distance(Direction.REAR),
             motion_required=False,
         )
-        self.motor.set_velocity(LinearAngular(0.0, 0.0), ctx)
+        self.motor.set_velocity(
+            LinearAngular(0.0, 0.0), ctx,
+            source="navigation", priority=CommandPriority.NAVIGATION,
+        )
         return NavResult(
             state=NavState.ESTOP, target=LinearAngular(),
             reason=f"navigation estop: {reason}", waypoint=self.fsm.current,

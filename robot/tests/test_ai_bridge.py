@@ -10,6 +10,7 @@ tests own the two claims that make that safe:
 
 from __future__ import annotations
 
+from collections import namedtuple
 from types import SimpleNamespace
 from typing import Any
 
@@ -18,10 +19,12 @@ import pytest
 
 from app.ai.bridge import (
     BridgeSafetyError,
+    RuntimeMissionRequester,
     RuntimeStateProvider,
     RuntimeVisionAnalyzer,
     assert_no_motor_path,
     build_agent_for_runtime,
+    build_mission_requester,
 )
 from app.ai.ollama_client import OllamaClientError
 from app.config.models import LlmConfig
@@ -575,6 +578,23 @@ class TestAgentWiring:
         assert agent._vision is None
 
 
+class StubDetector:
+    """A stand-in object detector.
+
+    The dev host has no onnxruntime, so a bridge test that wants the composition
+    to have something to name injects this instead of the real session. The scene
+    composition only reads a detection's name and score.
+    """
+
+    _Entry = namedtuple("_Entry", "class_id confidence")
+
+    def __init__(self, labels: tuple[str, ...] = ()) -> None:
+        self.labels = labels
+
+    def detect(self, array) -> list[Any]:
+        return [self._Entry(label, 0.7) for label in self.labels]
+
+
 class TestFastTiersWithoutVlm:
     """The deterministic tiers are not the vision model's subscriber.
 
@@ -619,12 +639,61 @@ class TestFastTiersWithoutVlm:
             vision_config=VisionConfig(enabled=True, detection_model="onnx",
                                        onnx_model_path="/tmp/none.onnx"),
             vlm_enabled=False)
-        with pytest.raises(LookupError, match="vision model is switched off"):
-            analyzer.describe("what is this?")
+        # Switching the model off must not switch looking off: an open ask gets
+        # the deterministic composition instead of a dead end.
+        analyzer._fast._detector = StubDetector(("cup", "person"))
+        result = analyzer.describe("what do you see?")
         assert client.json_calls == 0
         assert client.text_calls == 0
         # Refusing the model does not refuse the tiers.
         assert analyzer.detector_status()["enabled"] is True
+        assert "cup" in result["answer"]
+        assert result["people_visible"] == 1
+        assert result["answer"].endswith("That is all I recognised.")
+        assert result["recognised_only"] is True
+        assert "no vision language model was used" in result["note"]
+        assert result["simulated"] is False
+        # No boxes are claimed, because the composition measured none.
+        assert result["people_boxes"] == []
+        assert result["obstacles"] is None
+
+    def test_with_no_model_and_no_tiers_the_look_refuses_with_both_facts(
+        self,
+    ) -> None:
+        from app.config.models import VisionConfig
+
+        client = FakeClient()
+        analyzer = RuntimeVisionAnalyzer(
+            client=client, camera=FakeCamera(frame={"ok": True, "source": "real",
+                                                    "data": {"human": frame_array(2)}}),
+            model="moondream",
+            vision_config=VisionConfig(enabled=True, fast_tiers_enabled=False),
+            vlm_enabled=False)
+        with pytest.raises(LookupError, match="vision model is switched off"):
+            analyzer.describe("what do you see?")
+        assert client.json_calls == 0
+        assert client.text_calls == 0
+
+    def test_a_look_with_a_broken_detector_refuses_rather_than_gropes(
+        self,
+    ) -> None:
+        from app.config.models import VisionConfig
+
+        client = FakeClient()
+        analyzer = RuntimeVisionAnalyzer(
+            client=client, camera=FakeCamera(frame={"ok": True, "source": "real",
+                                                    "data": {"human": frame_array(2)}}),
+            model="moondream",
+            vision_config=VisionConfig(enabled=True),
+            vlm_enabled=False)
+        # The tiers are wired and the camera has a frame, but the one tool the
+        # composition needs cannot run. Saying "mostly red" would read as a
+        # complete look, so the ask refuses.
+        analyzer._fast._detector = None
+        analyzer._fast._detector_factory = lambda: None
+        with pytest.raises(LookupError, match="fast tiers are unavailable"):
+            analyzer.describe("what do you see?")
+        assert client.json_calls == 0
 
     def test_the_detector_is_reported_as_configured_with_the_vlm_off(self) -> None:
         # The screen must be able to tell "the detector is here" from "the vision
@@ -846,6 +915,411 @@ class TestRuntimeStateProvider:
         assert view.estop_latched is True
 
 
+class TestPatrolMissionAndStatus:
+    """Ordering, stopping and reading a patrol through the bridge.
+
+    `RuntimeMissionRequester` is the only object the AI layer may use to
+    influence the robot, and it now also answers "what is your patrol status".
+    These tests hold it to the two halves of that job:
+
+    - the read is read-only. No plan, no route, no velocity, and no model or
+      detector call: a status answer that ran inference would put a model's
+      latency on the loop that owns the serial link, and a `None` snapshot has to
+      stay "no context" rather than becoming an all-clear.
+    - the mission stop closes the mission record and touches nothing else. It
+      cannot be the thing that asks for movement, and a patrol that was never
+      planned (vision-only) is reported as never having been planned.
+    """
+
+    class Record:
+        def __init__(self, mission_id: str, mission: str = "patrol",
+                     status: str = "running", retries: int = 0,
+                     detail: dict | None = None) -> None:
+            self.mission_id = mission_id
+            self.mission = mission
+            self.status = status
+            self.retries = retries
+            self.detail = detail if detail is not None else {}
+
+    class Memory:
+        """The one mutation a lifecycle request is allowed to make."""
+
+        def __init__(self, records: list) -> None:
+            self.by_id = {r.mission_id: r for r in records}
+            self.marks: list[tuple[str, dict]] = []
+
+        def mark(self, mission_id: str, **changes):
+            self.marks.append((mission_id, dict(changes)))
+            record = self.by_id.get(mission_id)
+            if record is not None:
+                for key, value in changes.items():
+                    setattr(record, key, value)
+            return record
+
+    class Mission:
+        def __init__(self, records: list | None = None,
+                     plan_error: Exception | None = None) -> None:
+            self._records = list(records or [])
+            self.memory = TestPatrolMissionAndStatus.Memory(self._records)
+            self.plan_error = plan_error
+            self.plans: list[str] = []
+            self.recorded: list[tuple[str, str, dict]] = []
+
+        def plan(self, intent):
+            self.plans.append(intent.action)
+            if self.plan_error is not None:
+                raise self.plan_error
+            from app.missions.planner import MissionPlan
+
+            return MissionPlan(mission="patrol", waypoints=["w1", "w2", "w3"],
+                               strategy="waypoint-loop")
+
+        def record(self, mission_id: str, mission: str,
+                   detail: dict | None = None):
+            self.recorded.append((mission_id, mission, dict(detail or {})))
+            return TestPatrolMissionAndStatus.Record(
+                mission_id, mission, "pending", detail=dict(detail or {}))
+
+        def records(self) -> list:
+            return list(self._records)
+
+    class Navigation:
+        """Records route loads and fails loudly on anything that could drive."""
+
+        def __init__(self) -> None:
+            self.routes: list[list[str]] = []
+
+        def route(self, waypoints: list) -> None:
+            self.routes.append([w.label for w in waypoints])
+
+        def drive(self, *args, **kwargs):
+            raise AssertionError("the bridge must never command a velocity")
+
+        def tick(self, *args, **kwargs):
+            raise AssertionError("the bridge must never run a navigation tick")
+
+    class Snapshot:
+        """A CACHED detection snapshot. Any inference on it is a test failure."""
+
+        def __init__(self, value=None) -> None:
+            self.value = value
+            self.reads = 0
+            self.inference = 0
+
+        def __call__(self):
+            self.reads += 1
+            return self.value
+
+        def detect(self, *args, **kwargs):
+            self.inference += 1
+            raise AssertionError("detector inference ran on the mission path")
+
+        def describe(self, *args, **kwargs):
+            self.inference += 1
+            raise AssertionError("model inference ran on the mission path")
+
+        def warm_up(self, *args, **kwargs):
+            self.inference += 1
+            raise AssertionError("model warm-up ran on the mission path")
+
+    class Engine:
+        def __init__(self, state: str = "executing") -> None:
+            self._state = SimpleNamespace(value=state)
+            self.cancelled = 0
+
+        def get_current(self):
+            return (None, self._state)
+
+        def cancel(self):
+            self.cancelled += 1
+            return SimpleNamespace(value="cancelled")
+
+    def _requester(self, records=None, *, plan_error=None, motion=True,
+                   gate="armed", snapshot=None, engine=None):
+        mission = self.Mission(records or [], plan_error=plan_error)
+        navigation = self.Navigation()
+        requester = RuntimeMissionRequester(
+            mission, navigation,  # type: ignore[arg-type]
+            clock=lambda: 1.0,
+            engine=engine,
+            motion_available=(None if motion is None else lambda: motion),
+            gate_state=(None if gate is None else lambda: gate),
+            detections=snapshot,
+        )
+        return requester, mission, navigation
+
+    def test_a_status_read_produces_no_plan_and_no_route(self) -> None:
+        requester, mission, navigation = self._requester()
+        status = requester.patrol_status()
+        assert status["state"] == "none"
+        assert status["moving"] is False
+        assert mission.plans == []
+        assert navigation.routes == []
+
+    def test_a_running_record_is_reported_with_its_own_route(self) -> None:
+        requester, _mission, _nav = self._requester([self.Record("p-1")])
+        status = requester.patrol_status()
+        assert status["state"] == "running"
+        assert status["mission_id"] == "p-1"
+        assert status["retries"] == 0
+
+    def test_a_moving_claim_needs_a_chassis_and_an_armed_gate(self) -> None:
+        running = [self.Record("p-1", status="running")]
+        armed, _m, _n = self._requester(running, gate="armed", motion=True)
+        assert armed.patrol_status()["moving"] is True
+        disarmed, _m, _n = self._requester(running, gate="disarmed", motion=True)
+        status = disarmed.patrol_status()
+        assert status["moving"] is False
+        assert status["record_says_moving"] is True
+        assert "disarmed" in status["refusal"]
+
+    def test_a_running_record_on_a_robot_with_no_wheels_is_not_movement(
+        self,
+    ) -> None:
+        requester, _m, _n = self._requester(
+            [self.Record("p-1", status="running")], motion=False, gate="disarmed")
+        status = requester.patrol_status()
+        assert status["moving"] is False
+        assert status["refusal"] == "this build has no drive system"
+
+    def test_no_flags_wired_means_no_claim(self) -> None:
+        # Absent callables read as `None` - "this process does not know" - and
+        # never as the reassuring default of armed-and-ready.
+        requester, _m, _n = self._requester(
+            [self.Record("p-1", status="running")], motion=None, gate=None)
+        status = requester.patrol_status()
+        assert status["motion_available"] is None
+        assert status["gate_state"] is None
+        assert status["armed"] is False
+        assert status["moving"] is False
+
+    def test_an_unreadable_mission_log_is_unknown_not_idle(self) -> None:
+        class Unreadable(TestPatrolMissionAndStatus.Mission):
+            def records(self):
+                raise RuntimeError("missions.json is locked")
+
+        mission = Unreadable()
+        requester = RuntimeMissionRequester(
+            mission, self.Navigation(),  # type: ignore[arg-type]
+            motion_available=lambda: True, gate_state=lambda: "armed")
+        status = requester.patrol_status()
+        assert status["readable"] is False
+        assert status["state"] == "unknown"
+        assert status["moving"] is False
+
+    def test_the_engine_state_is_carried_into_the_status(self) -> None:
+        engine = self.Engine(state="executing")
+        requester, _m, _n = self._requester([self.Record("p-1")], engine=engine)
+        assert requester.patrol_status()["engine_state"] == "executing"
+
+    def test_detections_come_from_the_cache_and_are_context_only(self) -> None:
+        snapshot = self.Snapshot([{"label": "cup"}, {"label": "person"}])
+        requester, _m, _n = self._requester(snapshot=snapshot)
+        detections = requester.patrol_status()["detections"]
+        assert detections["known"] is True
+        assert detections["count"] == 2
+        assert detections["source"] == "cached snapshot"
+        assert "never vetoes" in detections["note"]
+        # Read, never computed: not one inference call on the snapshot's object.
+        assert snapshot.reads == 1
+        assert snapshot.inference == 0
+
+    def test_a_missing_snapshot_is_no_context_never_a_clear_route(self) -> None:
+        requester, _m, _n = self._requester()
+        assert requester.patrol_status()["detections"] is None
+        empty = self.Snapshot(None)
+        requester, _m, _n = self._requester(snapshot=empty)
+        assert requester.patrol_status()["detections"] is None
+        assert empty.reads == 1
+
+    def test_a_snapshot_callable_that_throws_is_no_context_not_a_crash(
+        self,
+    ) -> None:
+        def wedged():
+            raise TimeoutError("detector thread is wedged")
+
+        requester, _m, _n = self._requester(snapshot=wedged)
+        status = requester.patrol_status()
+        assert status["detections"] is None
+        assert status["readable"] is True
+
+    def test_a_mission_stop_closes_the_record_and_routes_nothing(self) -> None:
+        record = self.Record("p-1", status="running")
+        requester, mission, navigation = self._requester([record])
+        outcome = requester.stop_patrol()
+        assert outcome["ok"] is True
+        assert outcome["mission_id"] == "p-1"
+        assert record.status == "cancelled"
+        assert navigation.routes == []
+        assert mission.plans == []
+
+    def test_a_paused_patrol_can_be_stopped_too(self) -> None:
+        record = self.Record("p-1", status="paused")
+        requester, _m, _navigation = self._requester([record])
+        assert requester.stop_patrol()["status"] == "cancelled"
+
+    def test_a_stop_with_nothing_running_says_so(self) -> None:
+        requester, _m, _navigation = self._requester()
+        outcome = requester.stop_patrol()
+        assert outcome["ok"] is False
+        assert outcome["status"] == "none"
+        assert _navigation.routes == []
+
+    def test_a_stop_also_cancels_the_engine_when_one_is_wired(self) -> None:
+        engine = self.Engine()
+        requester, _m, _navigation = self._requester(
+            [self.Record("p-1", status="running")], engine=engine)
+        outcome = requester.stop_patrol()
+        assert outcome["engine"] == "cancelled"
+        assert engine.cancelled == 1
+
+    def test_starting_a_patrol_stores_the_cached_context_not_a_detection_run(
+        self,
+    ) -> None:
+        snapshot = self.Snapshot(["cup"])
+        requester, mission, navigation = self._requester(snapshot=snapshot)
+        result = requester.start_patrol(laps=2)
+        assert result["ok"] is True
+        assert navigation.routes == [["w1", "w2", "w3"]]
+        _id, _name, detail = mission.recorded[0]
+        assert detail["detections"]["count"] == 1
+        assert detail["params"] == {"laps": 2}
+        # SIMULATED coordinates are labelled as such instead of being spoken as
+        # a measured route (AGENTS.md rule 2).
+        assert "SIMULATED" in detail["waypoint_source"]
+        assert snapshot.inference == 0
+
+    def test_a_snapshot_that_is_a_plain_list_is_still_counted(self) -> None:
+        requester, _m, _n = self._requester(
+            snapshot=lambda: {"detections": ["cup"], "simulated": True})
+        detections = requester.patrol_status()["detections"]
+        assert detections["count"] == 1
+        assert detections["simulated"] is True
+
+    def test_the_requester_holds_nothing_motor_shaped(self) -> None:
+        requester, _m, _n = self._requester()
+        assert_no_motor_path(requester, requester._mission, requester._navigation,
+                             requester._engine)
+
+
+class TestStaleDetectionSnapshot:
+    """A stale cached look is its own fact, never a clear route and never a re-look.
+
+    The mission path may only ever read a snapshot somebody else computed: 640px
+    inference is ~767 ms on this board and no model is allowed inside the loop that
+    answers the operator (AGENTS.md rule 1). And a picture of a bench that has
+    since moved is not visual context for a route.
+    """
+
+    def _probe(self):
+        harness = TestPatrolMissionAndStatus()
+        return harness._requester(
+            snapshot=lambda: {"objects": [{"label": "cup"}], "stale": True,
+                              "frame_age_ms": 5000, "reason": "stale",
+                              "simulated": False})
+
+    def test_a_stale_snapshot_is_known_false_but_keeps_its_age(self) -> None:
+        requester, _m, _n = self._probe()
+        detections = requester.patrol_status()["detections"]
+        # "I looked and it is too old" is not the same as "I have never looked".
+        assert detections["known"] is False
+        assert detections["stale"] is True
+        assert detections["frame_age_ms"] == 5000
+
+    def test_a_current_snapshot_is_known_true(self) -> None:
+        harness = TestPatrolMissionAndStatus()
+        requester, _m, _n = harness._requester(
+            snapshot=lambda: {"objects": [{"label": "cup"}], "stale": False,
+                              "frame_age_ms": 40, "reason": "ok"})
+        detections = requester.patrol_status()["detections"]
+        assert detections["known"] is True
+        assert detections["frame_age_ms"] == 40
+
+    def test_scene_snapshot_runs_no_inference(self) -> None:
+        from app.config.models import VisionConfig
+        from app.perception.vision.awareness import AwarenessItem, SceneSnapshot
+
+        class NoInferenceDetector:
+            class_names = ("cup",)
+
+            def detect(self, array):  # pragma: no cover - must never run
+                raise AssertionError("a scene snapshot must never run inference")
+
+        class CachedAwareness:
+            def __init__(self, snapshot):
+                self._snapshot = snapshot
+
+            def latest(self):
+                return self._snapshot
+
+        analyzer = RuntimeVisionAnalyzer(
+            client=FakeClient(),
+            camera=FakeCamera(frame={"ok": True, "source": "real",
+                                     "data": {"human": frame_array(2)}}),
+            model="moondream",
+            vision_config=VisionConfig(enabled=True, detection_model="onnx",
+                                       onnx_model_path="/tmp/none.onnx"),
+            vlm_enabled=False)
+        # Nothing has been looked at yet: the honest read is "no visual context",
+        # and it costs no frame.
+        analyzer._fast._detector = NoInferenceDetector()
+        assert analyzer.scene_snapshot() is None
+
+        # Seed a cached look; the read must hand it back without touching the
+        # detector. A raise inside `detect` would fail this test outright.
+        item = AwarenessItem(name="cup", confidence=0.8, box=(0.1, 0.1, 0.5, 0.5),
+                             center=(0.3, 0.3), side="left", height="middle",
+                             track_id=1)
+        snapshot = SceneSnapshot(
+            items=(item,), counts={"cup": 1}, summary="I can see a cup.",
+            camera="human", simulated=False, captured_ms=0, frame_age_ms=10,
+            confidence=0.8, reason="ok", stale=False)
+        analyzer._fast._awareness = CachedAwareness(snapshot)
+        data = analyzer.scene_snapshot()
+        assert data is not None
+        assert data["objects"] == ["cup"]
+        assert data["stale"] is False
+
+    def test_scene_snapshot_with_nothing_wired_is_none(self) -> None:
+        analyzer = RuntimeVisionAnalyzer(
+            client=FakeClient(), camera=FakeCamera(frame={"ok": True, "source": "real",
+                                                          "data": {"human": frame_array(2)}}),
+            model="moondream", vlm_enabled=False)
+        analyzer._fast = None
+        assert analyzer.scene_snapshot() is None
+
+
+
+class TestMissionRequesterCompositionRoot:
+    """`build_mission_requester` is the one recipe, used by both callers."""
+
+    def test_vision_only_registry_reports_no_motion(self) -> None:
+        from app.controllers.disabled import (
+            DisabledMissionController,
+            DisabledMotorController,
+            DisabledNavigationController,
+        )
+
+        registry = SimpleNamespace(
+            mission=DisabledMissionController(),
+            navigation=DisabledNavigationController(DisabledMotorController()),
+            motors=DisabledMotorController(),
+            motion_available=False,
+        )
+        requester = build_mission_requester(registry)
+        status = requester.patrol_status()
+        assert status["motion_available"] is False
+        assert status["gate_state"] == "disarmed"
+        assert status["state"] == "none"
+        assert status["moving"] is False
+        assert status["detections"] is None
+        # Ordering a patrol here still goes through the disabled planner, which
+        # refuses before a plan exists: the status path did not reopen that door.
+        outcome = requester.start_patrol(laps=1)
+        assert outcome["ok"] is False
+        assert "planner refused" in outcome["reason"]
+
+
 class TestSafetyBoundary:
     def test_a_motor_service_instance_is_refused(self) -> None:
         from app.safety.service import MotorService
@@ -882,5 +1356,6 @@ class TestSafetyBoundary:
 
 
 __all__ = ["TestAgentWiring", "TestFrameSelection", "TestModelRequest",
-           "TestNothingToSee", "TestRuntimeStateProvider",
+           "TestMissionRequesterCompositionRoot", "TestNothingToSee",
+           "TestPatrolMissionAndStatus", "TestRuntimeStateProvider",
            "TestSafetyBoundary"]

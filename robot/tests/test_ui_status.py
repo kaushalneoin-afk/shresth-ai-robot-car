@@ -15,15 +15,23 @@ from typing import Any
 
 import pytest
 
+from app.ui.facegrid import Pose
 from app.ui.kiosk import (
+    ANIMATION_DT_MAX_S,
     KioskView,
+    animation_dt_s,
     estop_box,
+    face_report,
+    newest_snapshot,
     row_geometry,
     row_text_px,
 )
+from app.ui.portrait import Portrait
 from app.ui.preflight import COMPONENTS, PreflightFacts, evaluate
 from app.ui.status import (
+    PERSON_STALE_S,
     PROTOCOL_VERSION,
+    SAY_MAX_CHARS,
     StatusBoard,
     StatusClient,
     StatusServer,
@@ -44,6 +52,11 @@ def _board(mode: str = "hardware-test", simulated: bool = False) -> StatusBoard:
     board.robot_state = "ready"
     board.gate_state = "ARMED"
     board.watchdog_armed = True
+    # A robot that has finished reporting also has drive states filled in. Leaving
+    # them None would make this fixture's banner read "unmeasured", not "healthy".
+    board.facts.navigation_enabled = False
+    board.facts.route_loaded = False
+    board.facts.route_configured = False
     board.boot_phase = "ready"
     board.heartbeat_ok = True
     board.sonar_channels = {"front_left": 50.0, "front_center": 60.0,
@@ -114,6 +127,53 @@ class TestStatusBoard:
         board.apply_slow_facts(mic_devices=["USB PnP Sound Device"])
         assert board.facts.mic_devices == ["USB PnP Sound Device"]
         assert board.facts.camera_devices == []
+
+
+class TestPersonTracking:
+    """The animated eyes may only follow somebody the eye system actually reported.
+
+    Both halves are load-bearing: without the `None` the face keeps staring at a
+    person who walked away, and without the expiry a greeter thread that died leaves
+    the whole panel tracking an empty room forever. AGENTS.md rule 2, in pixels.
+    """
+
+    def test_a_reported_position_reaches_the_snapshot(self) -> None:
+        board = _board()
+        board.set_person((0.2, -0.1))
+        assert board.snapshot()["person"] == [0.2, -0.1]
+
+    def test_an_empty_room_is_published_as_none(self) -> None:
+        board = _board()
+        board.set_person((0.2, -0.1))
+        board.set_person(None)
+        assert board.snapshot()["person"] is None
+        assert board.person is None
+
+    def test_a_detection_older_than_a_few_looks_expires(self) -> None:
+        board = _board()
+        board.set_person((0.2, -0.1))
+        board.person_at = time.time() - PERSON_STALE_S - 1.0
+        assert board.snapshot()["person"] is None
+
+    def test_the_kiosk_carries_the_position_into_the_face_clock(self) -> None:
+        board = _board()
+        board.set_person((-0.6, 0.2))
+        view = KioskView.from_snapshot(board.snapshot(), now=time.time())
+        assert view.person == (-0.6, 0.2)
+
+    def test_a_stale_feed_drops_the_person_with_everything_else(self) -> None:
+        board = _board()
+        board.set_person((-0.6, 0.2))
+        snapshot = board.snapshot()
+        snapshot["updated_at"] = time.time() - 60.0
+        assert KioskView.from_snapshot(snapshot, now=time.time()).person is None
+
+    def test_a_malformed_position_is_nobody_rather_than_a_guess(self) -> None:
+        for raw in ([0.5], "left", [1, 2, 3], None, {"x": 1}):
+            snapshot = _board().snapshot()
+            snapshot["person"] = raw
+            view = KioskView.from_snapshot(snapshot, now=time.time())
+            assert view.person is None, raw
 
 
 @needs_unix
@@ -253,6 +313,78 @@ class TestStatusSocket:
             server.stop()
 
 
+class TestSayCommand:
+    """The panel can ask for one utterance, and only for one utterance.
+
+    Lip-sync cannot be tested without something being said, and requiring a
+    spoken question first makes every run depend on somebody standing at the
+    bench. It is capped and whitelisted here because the same socket already
+    carries e-stops: what arrives on it has to be provably speech-only.
+    """
+
+    def _board(self) -> StatusBoard:
+        return StatusBoard()
+
+    def _server(self, board: StatusBoard) -> StatusServer:
+        return StatusServer(board, "/tmp/does-not-matter.sock")
+
+    def test_text_is_queued_for_the_runtime_to_speak(self) -> None:
+        board = self._board()
+        self._server(board)._handle_line(b'{"cmd": "say", "text": "Hello there"}')
+        assert board.commands == [{"cmd": "say", "text": "Hello there",
+                                   "source": "ui"}]
+
+    def test_blank_text_queues_nothing(self) -> None:
+        board = self._board()
+        server = self._server(board)
+        for text in ("", "   ", None):
+            server._handle_line(json.dumps({"cmd": "say", "text": text}).encode())
+        assert board.commands == []
+
+    def test_a_paragraph_is_cut_to_one_sentence(self) -> None:
+        board = self._board()
+        self._server(board)._handle_line(
+            json.dumps({"cmd": "say", "text": "x" * (SAY_MAX_CHARS + 500)}).encode())
+        assert len(board.commands[0]["text"]) == SAY_MAX_CHARS
+
+    def test_say_reaches_the_voice_and_nothing_else(self) -> None:
+        from types import SimpleNamespace
+
+        from app.main import RobotRuntime
+
+        spoken: list[str] = []
+
+        class _Motors:
+            def __getattr__(self, name: str):
+                raise AssertionError(f"`say` must never touch the motors ({name})")
+
+        runtime = SimpleNamespace(
+            status_feed=SimpleNamespace(drain_commands=lambda: [
+                {"cmd": "say", "text": "That is a bottle.", "source": "ui"}]),
+            voice_service=SimpleNamespace(announce=spoken.append),
+            registry=SimpleNamespace(motors=_Motors()),
+            last_ui_action="",
+        )
+        RobotRuntime._handle_ui_commands(runtime)
+        assert spoken == ["That is a bottle."]
+        assert "bottle" in runtime.last_ui_action
+
+    def test_a_say_with_no_voice_reports_that_instead_of_lying(self) -> None:
+        from types import SimpleNamespace
+
+        from app.main import RobotRuntime
+
+        runtime = SimpleNamespace(
+            status_feed=SimpleNamespace(drain_commands=lambda: [
+                {"cmd": "say", "text": "Anything", "source": "ui"}]),
+            voice_service=None,
+            registry=SimpleNamespace(),
+            last_ui_action="",
+        )
+        RobotRuntime._handle_ui_commands(runtime)
+        assert "unavailable" in runtime.last_ui_action.lower()
+
+
 class TestKioskView:
     def test_missing_snapshot_never_invents_ok(self) -> None:
         view = KioskView.from_snapshot(None)
@@ -260,7 +392,7 @@ class TestKioskView:
         assert {row.status for row in view.rows} == {"unknown"}
         assert "waiting" in view.rows[0].detail
 
-    def test_view_renders_all_seven_rows_with_evidence(self) -> None:
+    def test_view_renders_all_eight_rows_with_evidence(self) -> None:
         view = KioskView.from_snapshot(_board().snapshot())
         assert [row.name for row in view.rows] == list(COMPONENTS)
         assert view.headline == "READY"
@@ -467,9 +599,89 @@ class TestKioskLayout:
                            band_top=band_top,
                            band_bottom=band_top + self.DETAIL_PX) < width - text_left - 58
 
+    def test_the_last_row_stays_on_the_panel(self) -> None:
+        # Adding the drive row made eight verdicts, and at the pitch that was in
+        # use the eighth one's detail text sat at y=629 on a 600 px panel: the
+        # drive state simply did not exist on screen. Rows must end inside the
+        # panel, not run past its bottom edge.
+        width, height = 1024, 600
+        rows = row_geometry(width, height, len(COMPONENTS))
+        assert len(rows) == len(COMPONENTS)
+        for name_y, text_left, band_top in rows:
+            assert 0 <= name_y < band_top
+            assert 0 <= text_left < width
+            assert band_top + self.DETAIL_PX <= height
+
     def test_a_panel_with_no_room_left_still_reports_zero_not_negative(self) -> None:
         assert row_text_px(width=200, height=600, text_left=999,
                            band_top=520, band_bottom=538) == 0
+
+
+class TestDriveRow:
+    """The row that answers "why won't it drive itself", on the screen.
+
+    Autonomy has two switches the operator owns - `navigation.enabled` and
+    `navigation.patrol_route` - and until this row existed, a patrol that refused
+    to arm left no trace on the panel: the wheels stayed still and the reason was
+    only in the log. Each case below pins one of the four states a real robot can
+    be in, and the two lies this row must never tell: reading an unmeasured state
+    as "off", and reading a placeholder route as an armed one.
+    """
+
+    def test_an_unreported_state_is_unknown_not_switched_off(self) -> None:
+        # `None` means the loop has not filled the facts in yet. Saying "autonomy
+        # off" would be a claim about a switch nobody read.
+        row = evaluate(PreflightFacts(motion_available=True))["Drive"]
+        assert row.status == "unknown"
+
+    def test_a_robot_with_no_drive_system_says_so_rather_than_failing_one(
+        self,
+    ) -> None:
+        row = evaluate(PreflightFacts(motion_available=False))["Drive"]
+        assert row.status == "disabled"
+        assert "vision-only" in row.detail
+
+    def test_autonomy_off_is_a_choice_not_a_fault(self) -> None:
+        # `disabled` scores 0 in SEVERITY, so the banner still reads pre-flight ok
+        # on a robot whose owner simply has not switched autonomy on.
+        row = evaluate(PreflightFacts(motion_available=True, navigation_enabled=False,
+                                      route_loaded=False, route_configured=False))["Drive"]
+        assert row.status == "disabled"
+        assert "autonomy off" in row.detail
+
+    def test_autonomy_on_with_no_map_names_the_empty_switch(self) -> None:
+        row = evaluate(PreflightFacts(motion_available=True, navigation_enabled=True,
+                                      route_loaded=False, route_configured=False))["Drive"]
+        assert row.status == "disabled"
+        assert "patrol_route empty" in row.detail
+
+    def test_only_an_operator_configured_route_arms(self) -> None:
+        row = evaluate(PreflightFacts(motion_available=True, navigation_enabled=True,
+                                      route_loaded=True, route_configured=True))["Drive"]
+        assert row.status == "ok"
+        assert row.detail == "patrol route armed"
+
+    def test_a_running_mission_shows_on_the_armed_row(self) -> None:
+        row = evaluate(PreflightFacts(motion_available=True, navigation_enabled=True,
+                                      route_loaded=True, route_configured=True,
+                                      mission_running=True))["Drive"]
+        assert row.status == "ok"
+        assert row.detail == "patrol route armed, mission running"
+
+    def test_a_placeholder_route_loaded_on_a_real_robot_is_a_warning(self) -> None:
+        # The planner's built-in coordinates are SIMULATED and were never
+        # measured on a floor. If one is still loaded, something is wrong, and a
+        # degraded row is the honest reading - not "armed".
+        row = evaluate(PreflightFacts(motion_available=True, navigation_enabled=True,
+                                      route_loaded=True, route_configured=False))["Drive"]
+        assert row.status == "degraded"
+        assert "will not be driven" in row.detail
+
+    def test_the_row_never_presents_a_simulated_value_as_hardware(self) -> None:
+        row = evaluate(PreflightFacts(mode="dev", simulated_backends=True,
+                                      motion_available=True, navigation_enabled=True,
+                                      route_loaded=True, route_configured=True))["Drive"]
+        assert row.simulated is True
 
 
 def test_evaluate_is_a_pure_function_of_facts() -> None:
@@ -669,3 +881,153 @@ def test_a_failing_agent_probe_is_shown_as_a_fault_not_swallowed() -> None:
 
     assert verdict["detector_loaded"] is False
     assert "boom" in verdict["detector_error"]
+
+
+class TestFaceReport:
+    """The journal line the animation brief's live tests are proved by.
+
+    Section 7 asks for blinking, gaze and lip-sync to be demonstrated, and a
+    screenshot demonstrates none of them. These are the numbers the kiosk prints
+    every five seconds, so what is checked here is what the log will be read for.
+    """
+
+    def _pose(self, **overrides: Any) -> Pose:
+        return Pose(**{**{"gaze": (0.0, 0.0)}, **overrides})
+
+    def test_the_line_counts_the_window_not_since_boot(self) -> None:
+        line = face_report(blinks=5, doubles=1, seen_blinks=3, seen_doubles=0,
+                           pose=self._pose(), speaking=False)
+
+        assert "+2 blinks" in line
+        assert "(+1 doubles)" in line
+        assert "5 blinks" not in line
+
+    def test_a_wink_is_visible_as_text(self) -> None:
+        # One lid shut and one open is the failure the per-lid lag could introduce.
+        # It has to be distinguishable in the journal, not only on the panel.
+        line = face_report(blinks=1, doubles=0, seen_blinks=0, seen_doubles=0,
+                           pose=self._pose(blink_left=1.0, blink_right=0.0),
+                           speaking=False)
+
+        assert "lids 1.00/0.00" in line
+
+    def test_the_gaze_and_the_mouth_are_printed_with_their_signs(self) -> None:
+        line = face_report(blinks=0, doubles=0, seen_blinks=0, seen_doubles=0,
+                           pose=self._pose(gaze=(-0.31, 0.04), jaw=0.62),
+                           speaking=True)
+
+        assert "gaze -0.31/+0.04" in line
+        assert "jaw 0.62" in line
+        assert "speaking" in line
+
+    def test_the_quiet_state_is_named(self) -> None:
+        line = face_report(blinks=0, doubles=0, seen_blinks=0, seen_doubles=0,
+                           pose=self._pose(), speaking=False)
+
+        assert "quiet" in line
+
+    def test_the_line_agrees_with_the_clock_it_is_describing(self) -> None:
+        # The real contract: the numbers printed are the numbers the animation
+        # clock actually produced, read off its own pose rather than retyped.
+        portrait = Portrait(object())
+        pose = portrait.update(1 / 30, state="idle",
+                               look=(0.5, -0.25))
+
+        line = face_report(blinks=portrait.blinks, doubles=portrait.doubles,
+                           seen_blinks=0, seen_doubles=0, pose=pose,
+                           speaking=False)
+
+        assert f"gaze {pose.gaze[0]:+.2f}/{pose.gaze[1]:+.2f}" in line
+        assert f"lids {pose.blink_left:.2f}/{pose.blink_right:.2f}" in line
+
+
+class TestFrameLoopModel:
+    """The two rules that let the face run at its own rate instead of the feed's.
+
+    Measured on the Pi: waiting on the status socket made every frame 500 ms, and
+    a clock advanced by one nominal tick per frame then blinked at a fifteenth of
+    real speed. These are the functions the render loop uses to stop that.
+    """
+
+    def test_a_frame_with_nothing_new_keeps_the_snapshot_it_already_had(self) -> None:
+        live = {"robot_state": "ready", "ts": 100.0}
+
+        assert newest_snapshot(live, None) is live
+        assert newest_snapshot(live, {"robot_state": "thinking"})["robot_state"] \
+            == "thinking"
+
+    def test_no_snapshot_yet_is_still_reported_as_none(self) -> None:
+        # The boot case has to stay distinguishable: nothing received yet is what
+        # the screen is allowed to call "waiting for the robot process".
+        assert newest_snapshot(None, None) is None
+
+    def test_the_clock_advances_by_the_time_the_frame_actually_took(self) -> None:
+        assert animation_dt_s(1 / 30) == pytest.approx(1 / 30)
+        assert animation_dt_s(1 / 6) == pytest.approx(1 / 6)
+
+    def test_a_stall_is_not_paid_out_as_a_long_frame(self) -> None:
+        # A half-second hiccup must not drive the face through the blinks it
+        # missed; the clock stops at one deliberate maximum and no further.
+        assert animation_dt_s(5.0) == ANIMATION_DT_MAX_S
+        assert animation_dt_s(-1.0) == 0.0
+
+
+@needs_unix
+class TestPollWithoutWaiting:
+    def test_an_empty_socket_does_not_hold_the_frame(self, tmp_path: Path) -> None:
+        board = _board()
+        path = tmp_path / "nonblocking.sock"
+        server = StatusServer(board, path, interval_s=10.0).start()
+        client = StatusClient(path, timeout_s=3.0)
+        try:
+            assert client.connect() is True
+            started = time.perf_counter()
+            client.poll(0.0)
+            waited = time.perf_counter() - started
+
+            assert waited < 0.2, f"poll(0.0) blocked the frame for {waited:.3f} s"
+            assert client.last_error == ""
+        finally:
+            client.close()
+            server.stop()
+
+    def test_a_push_still_arrives_without_being_waited_for(self, tmp_path: Path) -> None:
+        board = _board()
+        path = tmp_path / "pushed.sock"
+        server = StatusServer(board, path, interval_s=0.05).start()
+        client = StatusClient(path, timeout_s=3.0)
+        try:
+            snapshot = None
+            deadline = time.monotonic() + 2.0
+            while snapshot is None and time.monotonic() < deadline:
+                snapshot = client.poll(0.0)
+                time.sleep(0.02)
+            assert snapshot is not None
+            assert snapshot["robot_state"] == "ready"
+        finally:
+            client.close()
+            server.stop()
+
+    def test_the_e_stop_still_goes_out_after_a_frame_that_read_nothing(
+        self, tmp_path: Path
+    ) -> None:
+        # The render loop deliberately leaves the socket non-blocking. A send that
+        # then failed would be a screen that cannot stop the motors, so the client
+        # puts the blocking mode back before it writes.
+        commands: list[dict[str, Any]] = []
+        board = _board()
+        path = tmp_path / "estop-after-drain.sock"
+        server = StatusServer(board, path, interval_s=10.0,
+                              on_command=commands.append).start()
+        client = StatusClient(path, timeout_s=1.0)
+        try:
+            assert client.connect() is True
+            client.poll(0.0)
+            assert client.send({"cmd": "estop"}) is True
+            deadline = time.monotonic() + 2.0
+            while not commands and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert commands and commands[0]["cmd"] == "estop"
+        finally:
+            client.close()
+            server.stop()

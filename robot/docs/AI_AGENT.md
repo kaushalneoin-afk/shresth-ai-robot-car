@@ -26,7 +26,7 @@ operator text
   -> DeterministicMotionController.compute()
   -> SafetyGate.filter()               (app/safety/gate.py)
   -> Esp32LinkClient.send_motor()
-  -> ESP32 -> L298N
+  -> ESP32 -> BTS7960
 ```
 
 The gate can still refuse any of it. A refused request returns a failed tool

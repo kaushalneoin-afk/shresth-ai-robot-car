@@ -28,14 +28,28 @@ class SimulatedValueMixin:
 # Samples
 # --------------------------------------------------------------------------- #
 
+# What a HC-SR04 that works reports when its beam hits nothing at all: it never
+# heard an echo inside the ESP32's 30 ms wait window, which is how far the
+# firmware measures (`SONAR_MAX_RANGE_CM` in esp32 firmware src/sonar.h, the
+# ceiling `UltrasonicConfig.max_range_cm` mirrors). A bare `None` cannot tell
+# that apart from a cut echo wire - both are "no echo" - so this value is
+# published ONLY for a channel that has already proven it can echo, and always
+# with `no_target` set, so nothing downstream can call it a measured distance.
+SONAR_NO_TARGET_CM = 400.0
+
 
 @dataclass
 class DistanceSample(SimulatedValueMixin):
     label: str  # front_left | front_center | front_right | rear
     angle_deg: float  # 0 = straight ahead, 180 = straight behind
-    distance_cm: float | None  # None = out of range / invalid
+    # None = no reading from a channel nobody has heard from yet: an unknown
+    # hazard, and the gate and the ESP32 both refuse to drive on one.
+    distance_cm: float | None
     simulated: bool = True
     note: str = ""
+    # True when `distance_cm` is the range ceiling rather than a bounced echo:
+    # the sensor is alive and this beam is simply pointing at nothing.
+    no_target: bool = False
 
 
 @dataclass
@@ -47,13 +61,20 @@ class UltrasonicScan:
         sample = self.samples.get(label)
         return None if sample is None else sample.distance_cm
 
-    def front_clearance_cm(self) -> float | None:
-        """Minimum front distance, or None when ANY front channel is unknown.
+    def no_target(self, label: str) -> bool:
+        """Is this beam alive and empty (as opposed to unread)?"""
+        sample = self.samples.get(label)
+        return sample is not None and sample.no_target
 
-        A dead/timeout channel is an unknown hazard, not clear space: returning
-        the min of only the surviving channels would report "clear" while the
-        robot is blind on that flank, and would disagree with the ESP32, which
-        holds the motors unless every sonar reads valid.
+    def front_clearance_cm(self) -> float | None:
+        """Minimum front distance, or None when a front channel is unproven.
+
+        An empty beam from a sensor that has echoed at least once since the port
+        opened contributes `SONAR_NO_TARGET_CM`: "nothing inside 400 cm" is the
+        widest clearance the array can honestly claim, not a gap in knowledge. A
+        channel that has never answered is still None, and None is still an
+        unknown hazard - the same rule the ESP32 applies before it will move a
+        wheel.
         """
         vals = [
             self.distance("front_left"),

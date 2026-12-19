@@ -1,5 +1,14 @@
 [Unit]
 Description=SHRESTH AI Vision-Only Service (AI + voice + cameras, no drive system)
+# DISABLED ON THE DEVICE as of 2026-10-18. It is kept, intact, as the rollback
+# and as a manual fallback: shresth-robot.service now resolves its own mode with
+# `auto`, so this unit's job (running the assistant when there is no drive
+# system) is done in-program, and having both units enabled is what once left a
+# reboot with no brain at all - see the measured journal evidence in
+# shresth-robot.service. To roll back: `sudo systemctl disable
+# shresth-vision.service` is reversed with `sudo systemctl enable
+# shresth-vision.service`, and restore shresth-robot.service from its
+# .bak-20261018-before-merge copy. Do not delete this file.
 Documentation=file:///home/krptech/piebot/docs/HARDWARE_BASELINE.md
 After=network-online.target sound.target
 Wants=network-online.target

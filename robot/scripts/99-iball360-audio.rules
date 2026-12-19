@@ -1,0 +1,17 @@
+# Udev rule for iBall 360 Meet X microphone auto-configuration
+# Triggers when the iBall 360 Meet X USB audio device is connected
+
+# Match iBall 360 Meet X by vendor/product ID (may need adjustment based on actual device)
+# Typical iBall USB audio devices: VID=1a86 (QinHeng), PID=8888 or similar
+# Run `lsusb` after connecting to find exact VID:PID
+
+# Generic rule for any USB audio device with "360" or "iball" in name
+SUBSYSTEM=="sound", KERNEL=="card*", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="8888", ACTION=="add", RUN+="/home/krptech/piebot/scripts/setup_audio.sh"
+
+# More generic rule - match by product string containing "360" or "iball"
+SUBSYSTEM=="sound", KERNEL=="card*", ENV{ID_MODEL}=="*360*", ACTION=="add", RUN+="/home/krptech/piebot/scripts/setup_audio.sh"
+SUBSYSTEM=="sound", KERNEL=="card*", ENV{ID_MODEL}=="*iball*", ACTION=="add", RUN+="/home/krptech/piebot/scripts/setup_audio.sh"
+SUBSYSTEM=="sound", KERNEL=="card*", ENV{ID_MODEL}=="*360*", ACTION=="add", RUN+="/home/krptech/piebot/scripts/setup_audio.sh"
+
+# Fallback: any new sound card that appears (will run script which auto-detects iBall)
+SUBSYSTEM=="sound", KERNEL=="card*", ACTION=="add", RUN+="/home/krptech/piebot/scripts/setup_audio.sh"

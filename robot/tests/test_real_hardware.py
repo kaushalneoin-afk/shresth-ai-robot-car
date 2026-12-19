@@ -15,7 +15,7 @@ from app.communication.link import Esp32LinkClient, SimulatedEsp32
 from app.config.loader import load_hardware_config
 from app.config.models import RobotConfig
 from app.controllers.registry import build_controllers
-from app.hardware.base import HardwareUnavailableError, MotorState
+from app.hardware.base import SONAR_NO_TARGET_CM, HardwareUnavailableError, MotorState
 from app.hardware.factory import build_hardware
 from app.hardware.real.backends import (
     Esp32MotorDriver,
@@ -95,7 +95,12 @@ class TestRealUltrasonic:
         assert scan.distance("rear") is None
 
     def test_dead_front_channel_makes_clearance_unknown(self) -> None:
-        """A blind flank is an unknown hazard, so forward must be refused."""
+        """A flank nobody has ever heard from is an unknown hazard: no forward.
+
+        This is the no-proof-of-life case, not the empty-beam case. The array was
+        just constructed, so `front_right` has not echoed once and there is no way
+        to tell "pointing at nothing" from "the echo wire is not connected".
+        """
         link = _real_link()
         link.link.ultrasonic_cm = {
             "front_left": 190.0,
@@ -105,6 +110,59 @@ class TestRealUltrasonic:
         scan = RealUltrasonic(link).scan()
         assert scan.distance("front_right") is None
         assert scan.front_clearance_cm() is None
+
+    def test_a_proven_beam_that_goes_quiet_reads_as_open_space(self) -> None:
+        """The bench bug of 2026-11-03: an empty front is not a broken front.
+
+        One echo proves the trigger pin, the wire, the 5V->3.3V divider and the
+        transducer for that channel, so every silence after it is the beam looking
+        past the 400 cm the firmware measures to. The value published is that
+        ceiling - the widest clearance the array can honestly claim - and it is
+        labelled `no_target` so no sentence can call it a distance that bounced.
+        """
+        link = _real_link()
+        array = RealUltrasonic(link)
+        assert array.scan().distance("front_center") == 34.0  # proves itself
+        link.link.ultrasonic_cm = {"front_left": 50.0, "front_center": None,
+                                   "front_right": 60.0, "rear": 150.0}
+        centre = array.scan().samples["front_center"]
+        assert centre.distance_cm == SONAR_NO_TARGET_CM
+        assert centre.no_target is True
+        assert centre.note == "no target within 400 cm"
+
+    def test_a_channel_that_has_never_echoed_is_not_open_space(self) -> None:
+        """The half of the rule that keeps the robot from driving blind.
+
+        Same wire answer - no echo - and the opposite meaning. Absence of proof is
+        not proof of room, so this channel stays None and the arc stays refused.
+        """
+        link = _real_link()
+        link.link.ultrasonic_cm = {"front_left": 50.0, "front_center": None,
+                                   "front_right": 60.0, "rear": 150.0}
+        scan = RealUltrasonic(link).scan()
+        centre = scan.samples["front_center"]
+        assert centre.distance_cm is None
+        assert centre.no_target is False
+        assert "has not echoed" in centre.note
+        assert scan.front_clearance_cm() is None
+
+    def test_proof_of_life_is_per_channel(self) -> None:
+        """One long corridor on one face buys nothing for the other three."""
+        link = _real_link()
+        array = RealUltrasonic(link)
+        link.link.ultrasonic_cm = {"front_left": 30.0, "front_center": None,
+                                   "front_right": None, "rear": None}
+        array.scan()
+        assert array.proven == frozenset({"front_left"})
+        link.link.ultrasonic_cm = {label: None for label in
+                                   ("front_left", "front_center",
+                                    "front_right", "rear")}
+        scan = array.scan()
+        assert scan.samples["front_left"].no_target is True
+        for label in ("front_center", "front_right", "rear"):
+            assert scan.samples[label].distance_cm is None, label
+        assert scan.front_clearance_cm() is None
+        assert scan.rear_clearance_cm() is None
 
     def test_all_front_channels_required_for_a_numeric_clearance(self) -> None:
         link = _real_link()

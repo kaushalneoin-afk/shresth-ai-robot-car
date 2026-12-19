@@ -78,7 +78,7 @@ class HardwareBundle:
 def _build_simulated(config: RobotConfig, hw: HardwareConfig) -> HardwareBundle:
     motors = MockMotorDriver()
     ultrasonic = MockUltrasonicArray()
-    battery = MockBatteryMonitor(voltage_mv=7_800)
+    battery = MockBatteryMonitor(voltage_mv=11_800)
     camera = MockCamera(hw.camera.width, hw.camera.height)
     return HardwareBundle(
         motors=motors,
@@ -120,6 +120,8 @@ def _build_real(config: RobotConfig, hw: HardwareConfig) -> HardwareBundle:
     link = Esp32LinkClient(
         SerialLink(hw.controller.uart_port, baudrate=hw.controller.baudrate),
         retries=1,
+        left_reversed=hw.controller.motor_driver.left_reversed,
+        right_reversed=hw.controller.motor_driver.right_reversed,
     )
     link.open()
     # The firmware's battery EMA starts at 0 mV and needs one sample period

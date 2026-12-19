@@ -6,8 +6,9 @@ Two cadences, deliberately separated:
   ESP32 serial link, so the socket thread can never interleave frames with the
   motor/heartbeat path.
 - `probe_slow()` runs on a daemon thread and only reads the host (ALSA device
-  lists, /dev/video*, Ollama /api/version, a 1 s microphone capture). None of
-  those can move a motor, so a slow probe can never delay the watchdog.
+  lists, /dev/video*, Ollama /api/version, `hostname -I`, a 1 s microphone
+  capture). None of those can move a motor, so a slow probe can never delay the
+  watchdog.
 
 Nothing here decides what is "green": it collects facts and
 `app.ui.preflight` judges them.
@@ -28,6 +29,7 @@ from typing import Any
 
 from app.audio.devices import capture_devices, playback_devices
 from app.communication.protocol import StatusFlags
+from app.network import local_ip
 from app.ui.preflight import describe_flag_names
 from app.ui.status import StatusBoard, video_devices
 
@@ -57,6 +59,12 @@ class StatusFeed:
         board.motion_available = bool(getattr(runtime.hardware, "motion_available", True))
         board.robot_state = runtime.state.state.value
         board.watchdog_armed = runtime.watchdogs.heartbeat.armed
+        # The two switches that decide whether a spoken patrol moves the wheels,
+        # read from the running config and the engine the runtime just armed.
+        nav = runtime.registry.navigation
+        board.facts.navigation_enabled = bool(runtime.config.navigation.enabled)
+        board.facts.route_loaded = bool(nav.has_route())
+        board.facts.route_configured = bool(nav.route_configured())
         board.facts.mode = runtime.mode.value
         board.facts.simulated_backends = runtime.hardware.simulated
         board.facts.state_writable = bool(getattr(runtime, "state_writable", True))
@@ -206,6 +214,11 @@ class StatusFeed:
                 specs = [self.ui.mic_device] if self.ui.mic_device else [mics[0].spec]
                 facts["mic_capture_ok"] = microphone_capture_ok(specs)
         board.apply_slow_facts(**facts)
+        # `address` is a board field, not a pre-flight fact: nothing scores it.
+        # It shells out to `hostname -I`, so it belongs on this thread and never
+        # on the tick. An empty result is left empty - the screen shows unknown
+        # rather than an address this machine was never given.
+        board.set_address(local_ip())
 
     def _mic_evidence_from_listener(self) -> bool | None:
         """Did the voice thread's microphone really stream samples recently?

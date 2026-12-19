@@ -7,9 +7,9 @@ any host that is not a Linux Pi with the expected devices. None of this code has
 been exercised against real hardware yet; the entire package is marked
 UNVERIFIED until the hardware-test phase runs on the Pi with devices attached.
 
-Note on wiring: the ESP32 is the ONLY device connected to motors (via L298N)
+Note on wiring: the ESP32 is the ONLY device connected to motors (via 2x BTS7960)
 and HC-SR04 ultrasonics. The Pi speaks UART to the ESP32 — it has no direct
-GPIO to L298N or ultrasonic echo lines. See docs/ESP32_PROTOCOL.md.
+GPIO to the BTS7960 control lines or ultrasonic echo lines. See docs/ESP32_PROTOCOL.md.
 """
 
 from __future__ import annotations

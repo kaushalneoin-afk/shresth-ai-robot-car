@@ -7,7 +7,13 @@ import time
 
 import pytest
 
-from app.communication.link import Esp32LinkClient, LinkError, SerialLink, SimulatedEsp32
+from app.communication.link import (
+    Esp32LinkClient,
+    LinkError,
+    NackError,
+    SerialLink,
+    SimulatedEsp32,
+)
 from app.communication.protocol import DiagCommand, FrameType, StatusFlags, encode_message
 
 
@@ -107,7 +113,7 @@ class TestDiag:
         link, _ = _link()
         sub, text = link.diagnostic(DiagCommand.INFO)
         assert sub == DiagCommand.INFO
-        assert "piebot-esp32 sim-2.1.0" in text
+        assert "piebot-esp32 sim-" in text
         assert "uptime_ms=" in text
 
     def test_diag_pins_reports_active_car(self) -> None:
@@ -167,6 +173,128 @@ class _GatedTransport:
         self.entered_read.set()
         assert self.release.wait(5.0), "the test never released the reply"
         return self._replies.pop(0)
+
+
+class TestBatteryUnavailability:
+    """A chip that cannot read the pack must not be shown as a voltage.
+
+    The GPIO9 divider is disconnected on this bench, so the ADC floats to
+    full-scale. The firmware states that with `BATTERY_UNAVAILABLE_MV`, and the
+    Pi has to translate the sentinel into None instead of 65535 mV - which the
+    classifier would otherwise read as a perfectly charged 2S pack.
+    """
+
+    def test_the_sentinel_decodes_to_none(self) -> None:
+        esp32 = SimulatedEsp32(battery_mv=None)
+        esp32.open()
+        assert Esp32LinkClient(esp32, retries=1).read_battery_mv() is None
+
+    def test_an_unavailable_pack_sets_no_battery_flag(self) -> None:
+        esp32 = SimulatedEsp32(battery_mv=None)
+        esp32.open()
+        flags, _ = Esp32LinkClient(esp32, retries=1).read_status()
+        assert not flags & StatusFlags.BATTERY_CRITICAL
+        assert not flags & StatusFlags.BATTERY_LOW
+
+    def test_a_real_voltage_still_roundtrips(self) -> None:
+        esp32 = SimulatedEsp32(battery_mv=7_800)
+        esp32.open()
+        assert Esp32LinkClient(esp32, retries=1).read_battery_mv() == 7_800
+
+
+class TestNackIsAnAnswerNotALinkFailure:
+    """A refused frame must not become a retry loop.
+
+    The ESP32 NACKs a MOTOR frame while it holds the wheels (latched e-stop,
+    expired watchdog, obstacle, sonar fault, battery critical). That is a
+    decision, on a healthy wire, and re-transmitting it both argues with the
+    last line of hardware defense and turns one refusal into `retries` of them.
+    """
+
+    class _CountingTransport:
+        """Wraps the simulator so every write is visible to the test."""
+
+        def __init__(self, esp32: SimulatedEsp32) -> None:
+            self.esp32 = esp32
+            self.writes: list[int] = []
+
+        @property
+        def is_open(self) -> bool:
+            return self.esp32.is_open
+
+        def open(self) -> None:
+            self.esp32.open()
+
+        def close(self) -> None:
+            self.esp32.close()
+
+        def write_frame(self, frame: bytes) -> None:
+            self.writes.append(frame[2])  # the type byte
+            self.esp32.write_frame(frame)
+
+        def read_frame(self, timeout_s: float) -> bytes:
+            return self.esp32.read_frame(timeout_s)
+
+    def _held_link(self, retries: int = 3):
+        esp32 = SimulatedEsp32(battery_mv=7_800)
+        esp32.watchdog_stall = True  # the chip holds motion and NACKs it
+        port = self._CountingTransport(esp32)
+        port.open()
+        return Esp32LinkClient(port, retries=retries), port, esp32
+
+    def test_send_motor_under_a_hold_raises_nack(self) -> None:
+        link, _port, _esp32 = self._held_link()
+        with pytest.raises(NackError):
+            link.send_motor(60, 60)
+
+    def test_a_refused_frame_is_written_exactly_once(self) -> None:
+        # Contrast with `test_comm_loss_is_retried_and_nack_is_not` below: the
+        # same retries=3 budget re-sends a silent link three times and a
+        # refusal once.
+        link, port, _esp32 = self._held_link(retries=3)
+        with pytest.raises(NackError):
+            link.send_motor(60, 60)
+        assert port.writes == [FrameType.MOTOR.value]
+
+    def test_the_nack_names_the_frame_that_was_refused(self) -> None:
+        link, _port, _esp32 = self._held_link()
+        with pytest.raises(NackError) as excinfo:
+            link.send_motor(40, -40)
+        assert excinfo.value.rejected_type is FrameType.MOTOR
+
+
+class _SilentTransport:
+    """Answers nothing, forever: every read times out."""
+
+    def __init__(self) -> None:
+        self.writes = 0
+        self.is_open = True
+
+    def open(self) -> None: ...
+    def close(self) -> None: ...
+
+    def write_frame(self, frame: bytes) -> None:
+        self.writes += 1
+
+    def read_frame(self, timeout_s: float) -> bytes:  # noqa: ARG002
+        raise LinkError("no answer")
+
+
+def test_comm_loss_is_retried_and_nack_is_not() -> None:
+    """Same client, two outcomes: retries for silence, one shot for a refusal."""
+    silent = _SilentTransport()
+    link = Esp32LinkClient(silent, retries=3)  # type: ignore[arg-type]
+    assert link.ping() is False
+    assert silent.writes == 3  # 1 initial + 2 retries
+
+    held = SimulatedEsp32()
+    held.estop_latched = True
+    held.open()
+    counter = TestNackIsAnAnswerNotALinkFailure._CountingTransport(held)
+    motor_link = Esp32LinkClient(counter, retries=3)  # type: ignore[arg-type]
+    with pytest.raises(NackError):
+        motor_link.send_motor(50, 50)
+    assert counter.writes.count(FrameType.MOTOR.value) == 1
 
 
 class TestTransactionAtomicity:

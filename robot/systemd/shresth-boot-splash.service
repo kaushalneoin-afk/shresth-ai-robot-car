@@ -1,0 +1,35 @@
+[Unit]
+# SHRESTH AI Boot Splash
+#
+# Displays the SHRESTH AI logo on the framebuffer during early boot,
+# before the main application starts. Runs on /dev/fb0 directly,
+# no desktop environment required.
+#
+# This replaces the normal Raspberry Pi desktop boot experience.
+# The user never sees the desktop, taskbar, wallpaper, or application launcher.
+
+Description=SHRESTH AI Boot Splash
+Documentation=file:///home/krptech/piebot/docs/HARDWARE_BASELINE.md
+After=network.target systemd-user-sessions.service getty@tty1.service
+Before=shresth-core.service
+Conflicts=getty@tty1.service
+Wants=graphical.target
+
+[Service]
+Type=oneshot
+User=krptech
+WorkingDirectory=/home/krptech/piebot
+Environment=HOME=/home/krptech
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+Environment=PYTHONPATH=/home/krptech/piebot
+# TTY path for direct framebuffer access
+TTYPath=/dev/tty1
+# Run the boot splash script (displays logo, waits for UI readiness)
+ExecStart=/bin/bash /home/krptech/piebot/scripts/shresth-boot-splash.sh
+# No restart — this runs once at boot
+Restart=no
+StandardOutput=tty
+StandardError=tty
+
+[Install]
+WantedBy=multi-user.target

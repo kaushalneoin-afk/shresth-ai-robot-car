@@ -16,11 +16,32 @@ Usage
 from __future__ import annotations
 
 import argparse
+import logging
 import os
 import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+def configure_logging() -> None:
+    """Put the kiosk's own INFO lines on stdout, which is the only thing the journal reads.
+
+    The render-budget and blink lines this screen is judged by were being produced
+    and thrown away: this process never had a handler, so `logger.info` in
+    app.ui.kiosk went nowhere and the Pi's frame cost could not be measured at all.
+    Only the `robot` tree is turned up, so a third-party library's chatter cannot
+    bury them.
+    """
+    handler = logging.StreamHandler(sys.stdout)
+    # The same shape the robot process writes in, so one grep reads both services.
+    handler.setFormatter(logging.Formatter(
+        "%(asctime)s | %(levelname)-8s | %(name)s | "
+        "%(processName)s:%(threadName)s | %(message)s"))
+    board = logging.getLogger("robot")
+    board.setLevel(logging.INFO)
+    board.addHandler(handler)
+    board.propagate = False
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -91,6 +112,7 @@ def start_runtime(args):
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    configure_logging()
     if args.mode:
         os.environ["ROBOT_MODE"] = args.mode
 

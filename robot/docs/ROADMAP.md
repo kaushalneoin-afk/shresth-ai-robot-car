@@ -17,7 +17,9 @@ Status legend: `DONE` (verified by a run in session), `STUB` (imports, untested)
       hardware-test without devices.
 - [x] **DONE** Mission planner + JSON mission memory (atomic writes).
 - [x] **DONE** Intent parser (deterministic rules) + Ollama text client.
-- [x] **DONE** Dashboard (FastAPI view, parses only, never executes).
+- [x] ~~**DONE** Dashboard (FastAPI view, parses only, never executes)~~ — **removed
+      2026-11-01**: it was never launched, and its command endpoints answered
+      `executed: false`. The pygame kiosk (`app/ui/kiosk.py`) is the one UI.
 - [x] **DONE** CLI: `env`, `demo`, `ollama-smoke`, diagnostics.
 - [x] **DONE** `ruff check` clean; **88 pytest cases pass** (run in-session).
 - [x] **DONE** Docs: ARCHITECTURE, HARDWARE_BASELINE, MODES, SIMULATION, ESP32_PROTOCOL.
@@ -60,12 +62,13 @@ Status legend: `DONE` (verified by a run in session), `STUB` (imports, untested)
       `esp32/firmware/robot_car/config/{wiring,runtime}.h` (single source
       `configs/*.yaml`); regenerates on every pin/threshold change.
 - [x] **DONE** Firmware core (portable C++17 behind `pie::Hal`): frame codec +
-      CRC-8 with resync, L298N differential clamp [-100,100], sequential
+      CRC-8 with resync, per-side motor clamp [-100,100] (L298N through 2.3.0,
+      BTS7960 from 2.4.0), sequential
       HC-SR04 scheduler, battery EMA + low/critical, heartbeat watchdog
       (no-first-heartbeat = no motion), latched e-stop, level-triggered
       obstacle stop, battery-critical hold, STATUS/DIAG/telemetry replies.
-      Arduino glue: `robot_car.ino` + `arduino/arduino_hal.{h,cpp}` (NOT yet
-      compiled for ESP32).
+      Arduino glue: `robot_car.ino` + `arduino/arduino_hal.{h,cpp}`, compiled and
+      flashed on the bench S3 (2.3.0 on 2026-11-03).
 - [x] **DONE** Native host C++ tests (`tests/host_main.cpp`, mock HAL) + pytest
       `tests/test_firmware_conformance.py` byte-for-byte cross-check vs Python
       protocol — **all pass with g++**. `SimulatedEsp32` parity: POWERED_ON
@@ -85,14 +88,24 @@ Status legend: `DONE` (verified by a run in session), `STUB` (imports, untested)
 ## Phase 2b — Bench / hardware-test (pins now partially bench-verified)
 
 - Board conflicts found on the real S3 (HARDWARE_BASELINE.md): GPIO19/20 =
-  USB, NOT usable; GPIO27 crashes on OUTPUT — repinned IN4 27->11; pins 26-37
-  suspect until proven. Other wired pins proven stable.
+  USB, NOT usable; GPIO27 crashes on OUTPUT — repinned the old L298N IN4 27->11;
+  pins 26-37 suspect until proven. Other wired pins proven stable. GPIO8 is
+  occupied by a bench sensor (operator report 2026-11-17, UNVERIFIED), and
+  contrary to an earlier note here GPIO15 IS exposed and is now the right
+  module's enable. `Esp32ConfigHw` refuses a pin twice or a strap pin.
 - Free `/dev/ttyS0` from the serial console (needs user permission): disable
   console login, keep `enable_uart=1`. Bench currently uses the USB-CDC link.
-- Wire ESP32 + L298N + HC-SR04 + battery divider per `configs/hardware.yaml`
+- Wire ESP32 + 2x BTS7960 + HC-SR04 + battery divider per `configs/hardware.yaml`
   (update after scope/multimeter confirmation; ECHO must be divided to 3.3 V).
+- [ ] **BTS7960 commissioning (2.4.0, unflashed).** The Pi config half and the
+      firmware half are mutually atomic — 2.3.0's L298N table cannot drive the
+      new wiring — so both go on the same bench session. Open gate items: the RPWM/
+      LPWM group count per module, the logic-HIGH level at the module header
+      (74AHC244 VIH ~3.25 V at a 5 V rail), and steps 5/5a/5b of
+      `ESP32_FIRMWARE.md` §6 with the wheels LIFTED.
 - Calibrate battery divider/full-scale + record in HARDWARE_BASELINE.md
-  (current defaults would clamp a 7.4 V pack at 6.6 V).
+  (yaml now declares 1k + 330 = 4.03x against 3300 mV; that ratio is a component
+  count, not a meter reading).
 - Bench-test motors on a stand (mandatory before any wheeled run).
 
 ## Phase 2 — Perception
@@ -178,7 +191,37 @@ Status legend: `DONE` (verified by a run in session), `STUB` (imports, untested)
 
 - Real Ollama on the Pi (or remote) feeding the deterministic intent layer.
 - Self-verification of missions (retry bookkeeping in JSON memory).
-- Dashboard on the Pi serving telemetry.
+- Telemetry on the one UI: the kiosk reads the robot's status socket (no second server).
+
+### Boot / service items (2026-10-17 → 2026-10-18, board)
+
+- [~] **IN PROGRESS** Task #60: ONE boot-time unit resolving its own mode with
+      `auto`. A reboot measured on 2026-10-18 20:46 board time proved the old
+      two-unit scheme broken: with both units enabled and `/dev/esp32` present,
+      `shresth-vision` was condition-skipped and `shresth-robot` got no start job
+      at all (`-- No entries --`), i.e. no assistant in either half. Evidence in
+      `docs/HARDWARE_BASELINE.md`, rules in `docs/MODES.md`.
+- [~] **PARTIAL (repo-side)** `shresth-vision.service` is **kept, not deleted** -
+      the documented manual fallback and rollback for a bench with a dead drive
+      system (`systemd/shresth-vision.service`). Its header comment records it as
+      disabled on the device as of 2026-10-18, but the 20:46 reboot above had
+      **both** units enabled, so the disable is **UNVERIFIED on the board** until
+      re-checked with `systemctl show -p UnitFileState shresth-vision`.
+- [ ] **NEXT** Reboot-verify the merged unit on the board in all three cases:
+      node present, node absent, and node present but the chip silent (the
+      `drive-fallback` path is **UNVERIFIED on hardware**).
+- [~] **PARTIAL** `battery-sense`: a startup check now **names** a reading outside
+      `plausible_min_mv..plausible_max_mv` (4000..9000) as a NON-critical fault;
+      the 1390 mV "PASS" of 2026-10-18 is recorded as a **sense-path fault**, never
+      as the pack's state. The divider itself is still an open hardware fault.
+- [ ] **OPEN** Live-board config drift: the unit file still pins
+      `PIEBOT_UART_PORT=/dev/ttyACM0` (the repo pins `/dev/esp32`), and the live
+      config has `wake_word: ""` / `wake_aliases: []` where the repo carries
+      `"shresth"` / `["shred"]`. Splice additively; the operator decides.
+- [ ] **NEXT** The two proofs the face feature still lacks: an **audible** greeting
+      through the speaker, and a single-face reference photo for `kaushal`
+      (`person/kaushal.jpeg` holds three faces). Both marked UNVERIFIED in
+      `docs/VISION.md` and `docs/VISION_BENCH.md` Part I.
 
 ## Guardrails for every phase
 

@@ -1,0 +1,696 @@
+{
+  "version": 1,
+  "comment": "Real-camera accuracy matrix for SHRESTH AI's fast vision tiers. Ground truth is declared BEFORE the frame is captured, by this file plus the operator presenting the target. A case with no captured frame stays UNVERIFIED; a frame whose backend reports simulated is excluded from accuracy. Categories: objects, colours, person, fingers, lighting, viewpoint, routing. Eye rule (2026-10-18): the USB camera serves the face only - the greeter, the person tier, and face-to-face conversation. Every bench question (fingers, objects, colour, identification, pointing) is shot at and answered from the CSI camera, whose field of view covers the bench.",
+  "cases": [
+    {
+      "id": "obj-01-cup",
+      "category": "objects",
+      "role": "ground",
+      "question": "What objects do you see?",
+      "expect_tier": "objects",
+      "expect_role": "ground",
+      "check": {
+        "kind": "object_present",
+        "label": "cup"
+      },
+      "instruction": "Hold a drinking mug steady, centred, about 40 cm from the CSI camera. Nothing else in the frame.",
+      "reps": 3
+    },
+    {
+      "id": "obj-02-bottle",
+      "category": "objects",
+      "role": "ground",
+      "question": "What objects do you see?",
+      "expect_tier": "objects",
+      "expect_role": "ground",
+      "check": {
+        "kind": "object_present",
+        "label": "bottle"
+      },
+      "instruction": "Hold up a water bottle, centred, about 40 cm from the CSI camera.",
+      "reps": 3
+    },
+    {
+      "id": "obj-03-book",
+      "category": "objects",
+      "role": "ground",
+      "question": "What objects do you see?",
+      "expect_tier": "objects",
+      "expect_role": "ground",
+      "check": {
+        "kind": "object_present",
+        "label": "book"
+      },
+      "instruction": "Hold a book with the cover facing the camera, about 40 cm away.",
+      "reps": 3
+    },
+    {
+      "id": "obj-04-phone",
+      "category": "objects",
+      "role": "ground",
+      "question": "What objects do you see?",
+      "expect_tier": "objects",
+      "expect_role": "ground",
+      "check": {
+        "kind": "object_present",
+        "label": "cell phone"
+      },
+      "instruction": "Hold a smartphone screen-outward, about 35 cm from the CSI camera.",
+      "reps": 3
+    },
+    {
+      "id": "obj-05-remote",
+      "category": "objects",
+      "role": "ground",
+      "question": "What objects do you see?",
+      "expect_tier": "objects",
+      "expect_role": "ground",
+      "check": {
+        "kind": "object_present",
+        "label": "remote"
+      },
+      "instruction": "Hold a TV remote, buttons toward the camera, about 35 cm away.",
+      "reps": 3
+    },
+    {
+      "id": "obj-06-scissors",
+      "category": "objects",
+      "role": "ground",
+      "question": "What objects do you see?",
+      "expect_tier": "objects",
+      "expect_role": "ground",
+      "check": {
+        "kind": "object_present",
+        "label": "scissors"
+      },
+      "instruction": "Hold a pair of scissors open slightly, about 35 cm from the CSI camera.",
+      "reps": 3
+    },
+    {
+      "id": "obj-07-chair",
+      "category": "objects",
+      "role": "ground",
+      "question": "What objects do you see?",
+      "expect_tier": "objects",
+      "expect_role": "ground",
+      "check": {
+        "kind": "object_present",
+        "label": "chair"
+      },
+      "instruction": "Sit the camera on a chair back, or stand a chair 1 m from the CSI camera.",
+      "reps": 3
+    },
+    {
+      "id": "obj-08-laptop",
+      "category": "objects",
+      "role": "ground",
+      "question": "What objects do you see?",
+      "expect_tier": "objects",
+      "expect_role": "ground",
+      "check": {
+        "kind": "object_present",
+        "label": "laptop"
+      },
+      "instruction": "Open a laptop about 1 m from the CSI camera, screen facing it.",
+      "reps": 3
+    },
+    {
+      "id": "obj-09-banana",
+      "category": "objects",
+      "role": "ground",
+      "question": "What objects do you see?",
+      "expect_tier": "objects",
+      "expect_role": "ground",
+      "check": {
+        "kind": "object_present",
+        "label": "banana"
+      },
+      "instruction": "Hold a banana (or an apple, then change expect to apple) about 35 cm away.",
+      "reps": 3
+    },
+    {
+      "id": "obj-10-clock",
+      "category": "objects",
+      "role": "ground",
+      "question": "What objects do you see?",
+      "expect_tier": "objects",
+      "expect_role": "ground",
+      "check": {
+        "kind": "object_present",
+        "label": "clock"
+      },
+      "instruction": "Point the camera at a wall clock or desk clock about 1 m away.",
+      "reps": 3
+    },
+    {
+      "id": "obj-11-empty-desk",
+      "category": "objects",
+      "role": "ground",
+      "question": "What objects do you see?",
+      "expect_tier": "objects",
+      "expect_role": "ground",
+      "check": {
+        "kind": "object_absent",
+        "label": "cup"
+      },
+      "instruction": "Clear the desk completely and point the CSI camera at the bare surface. Negative control: the detector must not invent a cup.",
+      "reps": 3
+    },
+    {
+      "id": "obj-12-empty-floor",
+      "category": "objects",
+      "role": "ground",
+      "question": "What objects do you see on the ground?",
+      "expect_tier": "objects",
+      "expect_role": "ground",
+      "check": {
+        "kind": "object_absent",
+        "label": "bottle"
+      },
+      "instruction": "Leave the floor in front of the CSI camera empty. Negative control for the ground eye.",
+      "reps": 3
+    },
+    {
+      "id": "ide-01-cup",
+      "category": "identify",
+      "role": "ground",
+      "question": "Is this a cup?",
+      "expect_tier": "identify",
+      "expect_role": "ground",
+      "check": {
+        "kind": "identify",
+        "label": "cup"
+      },
+      "instruction": "Hold a drinking mug steady and centred, about 35 cm from the CSI camera, nothing else in frame. The yes/no form is what an operator actually says.",
+      "reps": 3
+    },
+    {
+      "id": "ide-02-bottle",
+      "category": "identify",
+      "role": "ground",
+      "question": "Is this a bottle?",
+      "expect_tier": "identify",
+      "expect_role": "ground",
+      "check": {
+        "kind": "identify",
+        "label": "bottle"
+      },
+      "instruction": "Hold up a water bottle, centred, about 35 cm from the CSI camera.",
+      "reps": 3
+    },
+    {
+      "id": "ide-03-phone",
+      "category": "identify",
+      "role": "ground",
+      "question": "Is this my phone?",
+      "expect_tier": "identify",
+      "expect_role": "ground",
+      "check": {
+        "kind": "identify",
+        "label": "cell phone"
+      },
+      "instruction": "Hold a smartphone screen-outward, about 35 cm away. Tests the spoken word the model does not use: it calls this class 'cell phone'.",
+      "reps": 3
+    },
+    {
+      "id": "ide-04-book",
+      "category": "identify",
+      "role": "ground",
+      "question": "What is this?",
+      "expect_tier": "identify",
+      "expect_role": "ground",
+      "check": {
+        "kind": "identify",
+        "label": "book"
+      },
+      "instruction": "Hold a book with the cover facing the camera, centred, about 35 cm away. A pointing question with no noun, so the answer comes from the thing nearest the centre of the view.",
+      "reps": 3
+    },
+    {
+      "id": "ide-05-scissors",
+      "category": "identify",
+      "role": "ground",
+      "question": "Are these scissors?",
+      "expect_tier": "identify",
+      "expect_role": "ground",
+      "check": {
+        "kind": "identify",
+        "label": "scissors"
+      },
+      "instruction": "Hold a pair of scissors open, centred, about 35 cm from the CSI camera.",
+      "reps": 3
+    },
+    {
+      "id": "ide-06-not-a-cup",
+      "category": "identify",
+      "role": "ground",
+      "question": "Is this a cup?",
+      "expect_tier": "identify",
+      "expect_role": "ground",
+      "check": {
+        "kind": "identify",
+        "label": "cup",
+        "expect": "no"
+      },
+      "instruction": "Hold a BOOK and ask whether it is a cup. Confirming 'yes' here is a false positive, whatever the detector fired on.",
+      "reps": 3
+    },
+    {
+      "id": "ide-07-empty-desk-pointing",
+      "category": "identify",
+      "role": "ground",
+      "question": "What is this?",
+      "expect_tier": "identify",
+      "expect_role": "ground",
+      "check": {
+        "kind": "identify",
+        "label": "book",
+        "expect": "no"
+      },
+      "instruction": "Point the CSI camera at an empty desk and ask what it is. Naming anything confidently is the failure this control looks for.",
+      "reps": 3
+    },
+    {
+      "id": "ide-08-box-word",
+      "category": "identify",
+      "role": "ground",
+      "question": "Is this a box?",
+      "expect_tier": "identify",
+      "expect_role": "ground",
+      "check": {
+        "kind": "identify_unknown",
+        "word": "box"
+      },
+      "instruction": "Hold a carton or boxed item up to the CSI camera. The deployed model's own metadata has no 'box' class, so the only correct answer says the word is one it cannot say - never a guessed neighbour.",
+      "reps": 1
+    },
+    {
+      "id": "ide-09-shoe-word",
+      "category": "identify",
+      "role": "ground",
+      "question": "Is this a shoe?",
+      "expect_tier": "identify",
+      "expect_role": "ground",
+      "check": {
+        "kind": "identify_unknown",
+        "word": "shoe"
+      },
+      "instruction": "Hold a shoe up to the CSI camera. Second unsupported word, so the vocabulary limit is measured twice rather than assumed.",
+      "reps": 1
+    },
+    {
+      "id": "col-01-red",
+      "category": "colours",
+      "role": "ground",
+      "question": "What colour is this?",
+      "expect_tier": "colour",
+      "expect_role": "ground",
+      "check": {
+        "kind": "colour",
+        "name": "red"
+      },
+      "instruction": "Fill the centre of the CSI camera's view with a red object or a red card, ~30 cm away.",
+      "reps": 3
+    },
+    {
+      "id": "col-02-blue",
+      "category": "colours",
+      "role": "ground",
+      "question": "What colour is this?",
+      "expect_tier": "colour",
+      "expect_role": "ground",
+      "check": {
+        "kind": "colour",
+        "name": "blue"
+      },
+      "instruction": "Fill the centre of the view with something blue, ~30 cm away.",
+      "reps": 3
+    },
+    {
+      "id": "col-03-green",
+      "category": "colours",
+      "role": "ground",
+      "question": "What colour is this?",
+      "expect_tier": "colour",
+      "expect_role": "ground",
+      "check": {
+        "kind": "colour",
+        "name": "green"
+      },
+      "instruction": "Fill the centre of the view with something green (a leaf, a green mug), ~30 cm away.",
+      "reps": 3
+    },
+    {
+      "id": "col-04-yellow",
+      "category": "colours",
+      "role": "ground",
+      "question": "What colour is this?",
+      "expect_tier": "colour",
+      "expect_role": "ground",
+      "check": {
+        "kind": "colour",
+        "name": "yellow"
+      },
+      "instruction": "Fill the centre of the view with something yellow, ~30 cm away.",
+      "reps": 3
+    },
+    {
+      "id": "col-05-white",
+      "category": "colours",
+      "role": "ground",
+      "question": "What colour is this?",
+      "expect_tier": "colour",
+      "expect_role": "ground",
+      "check": {
+        "kind": "colour",
+        "name": "white",
+        "also": [
+          "grey"
+        ]
+      },
+      "instruction": "Hold a sheet of white paper across the centre of the view, ~30 cm away. `grey` is accepted: indoor lighting puts white paper under the saturation threshold, and that is a naming-band fact, not a wrong colour.",
+      "reps": 3
+    },
+    {
+      "id": "col-06-black",
+      "category": "colours",
+      "role": "ground",
+      "question": "What colour is this?",
+      "expect_tier": "colour",
+      "expect_role": "ground",
+      "check": {
+        "kind": "colour",
+        "name": "black",
+        "also": [
+          "grey"
+        ]
+      },
+      "instruction": "Hold something matte black (a closed laptop lid, black cloth) across the centre of the view. `grey` is accepted for the same band-threshold reason as the white case; a hue name like blue or red is not.",
+      "reps": 3
+    },
+    {
+      "id": "per-01-one-person",
+      "category": "person",
+      "role": "human",
+      "question": "Is there a person in front of you?",
+      "expect_tier": "person",
+      "expect_role": "human",
+      "check": {
+        "kind": "person_count",
+        "count": 1
+      },
+      "instruction": "One person sitting or standing about 1.2 m from the USB camera, face and torso visible.",
+      "reps": 3
+    },
+    {
+      "id": "per-02-no-person",
+      "category": "person",
+      "role": "human",
+      "question": "Is there a person in front of you?",
+      "expect_tier": "person",
+      "expect_role": "human",
+      "check": {
+        "kind": "person_count",
+        "count": 0
+      },
+      "instruction": "Everyone steps out of the USB camera's view. Negative control.",
+      "reps": 3
+    },
+    {
+      "id": "per-03-far-person",
+      "category": "person",
+      "role": "human",
+      "question": "How many people do you see?",
+      "expect_tier": "person",
+      "expect_role": "human",
+      "check": {
+        "kind": "person_count",
+        "count": 1
+      },
+      "instruction": "One person stands about 3 m back, full body in frame.",
+      "reps": 3
+    },
+    {
+      "id": "per-04-occluded-person",
+      "category": "person",
+      "role": "human",
+      "question": "Is there a person in front of you?",
+      "expect_tier": "person",
+      "expect_role": "human",
+      "check": {
+        "kind": "person_present",
+        "count": 1
+      },
+      "instruction": "One person with half the body behind a door, wardrobe or wall. A miss here is a real limitation, not a failure to record.",
+      "reps": 3
+    },
+    {
+      "id": "fin-01-one",
+      "category": "fingers",
+      "role": "ground",
+      "question": "How many fingers am I showing?",
+      "expect_tier": "fingers",
+      "expect_role": "ground",
+      "check": {
+        "kind": "fingers",
+        "count": 1
+      },
+      "instruction": "Hold up ONE finger, palm to the CSI camera, ~30 cm away, steady for three seconds.",
+      "reps": 8
+    },
+    {
+      "id": "fin-02-two",
+      "category": "fingers",
+      "role": "ground",
+      "question": "How many fingers am I showing?",
+      "expect_tier": "fingers",
+      "expect_role": "ground",
+      "check": {
+        "kind": "fingers",
+        "count": 2
+      },
+      "instruction": "Hold up TWO fingers, steady, ~30 cm away.",
+      "reps": 8
+    },
+    {
+      "id": "fin-03-three",
+      "category": "fingers",
+      "role": "ground",
+      "question": "How many fingers am I showing?",
+      "expect_tier": "fingers",
+      "expect_role": "ground",
+      "check": {
+        "kind": "fingers",
+        "count": 3
+      },
+      "instruction": "Hold up THREE fingers, steady, ~30 cm away.",
+      "reps": 8
+    },
+    {
+      "id": "fin-04-five",
+      "category": "fingers",
+      "role": "ground",
+      "question": "How many fingers am I showing?",
+      "expect_tier": "fingers",
+      "expect_role": "ground",
+      "check": {
+        "kind": "fingers",
+        "count": 5
+      },
+      "instruction": "Hold up an OPEN PALM (five fingers), steady, ~30 cm away.",
+      "reps": 8
+    },
+    {
+      "id": "fin-05-no-hand",
+      "category": "fingers",
+      "role": "ground",
+      "question": "How many fingers am I showing?",
+      "expect_tier": "fingers",
+      "expect_role": "ground",
+      "check": {
+        "kind": "refuses",
+        "count": 0
+      },
+      "instruction": "No hand in frame at all. The tier must refuse or say it sees no hand - a confident number here is a false answer, not a pass.",
+      "reps": 8
+    },
+    {
+      "id": "fin-06-fist",
+      "category": "fingers",
+      "role": "ground",
+      "question": "How many fingers am I showing?",
+      "expect_tier": "fingers",
+      "expect_role": "ground",
+      "check": {
+        "kind": "fingers",
+        "count": 0
+      },
+      "instruction": "Hold a closed FIST toward the camera: skin is present but zero fingers are showing.",
+      "reps": 8
+    },
+    {
+      "id": "lit-01-dim-book",
+      "category": "lighting",
+      "role": "ground",
+      "question": "What objects do you see?",
+      "expect_tier": "objects",
+      "expect_role": "ground",
+      "check": {
+        "kind": "object_present",
+        "label": "book"
+      },
+      "instruction": "Turn the room lights off (or the dimmest usable setting) and repeat the book case at ~40 cm. Record the lux-level by eye, not by guess: note it in the results.",
+      "reps": 3
+    },
+    {
+      "id": "lit-02-backlit-cup",
+      "category": "lighting",
+      "role": "ground",
+      "question": "What objects do you see?",
+      "expect_tier": "objects",
+      "expect_role": "ground",
+      "check": {
+        "kind": "object_present",
+        "label": "cup"
+      },
+      "instruction": "Put the mug in front of a bright window so the camera is looking into the light, ~40 cm.",
+      "reps": 3
+    },
+    {
+      "id": "lit-03-dim-colour",
+      "category": "lighting",
+      "role": "ground",
+      "question": "What colour is this?",
+      "expect_tier": "colour",
+      "expect_role": "ground",
+      "check": {
+        "kind": "colour",
+        "name": "red"
+      },
+      "instruction": "Repeat the red case with the room lights off.",
+      "reps": 3
+    },
+    {
+      "id": "vie-01-near-book",
+      "category": "viewpoint",
+      "role": "ground",
+      "question": "What objects do you see?",
+      "expect_tier": "objects",
+      "expect_role": "ground",
+      "check": {
+        "kind": "object_present",
+        "label": "book"
+      },
+      "instruction": "Bring the book to ~15 cm so it overflows the frame edges.",
+      "reps": 3
+    },
+    {
+      "id": "vie-02-far-bottle",
+      "category": "viewpoint",
+      "role": "ground",
+      "question": "What objects do you see?",
+      "expect_tier": "objects",
+      "expect_role": "ground",
+      "check": {
+        "kind": "object_present",
+        "label": "bottle"
+      },
+      "instruction": "Stand the bottle about 2 m from the CSI camera, small in frame.",
+      "reps": 3
+    },
+    {
+      "id": "vie-03-angled-cup",
+      "category": "viewpoint",
+      "role": "ground",
+      "question": "What objects do you see?",
+      "expect_tier": "objects",
+      "expect_role": "ground",
+      "check": {
+        "kind": "object_present",
+        "label": "cup"
+      },
+      "instruction": "Rotate the mug about 45 degrees so it is seen from the side/top at an angle, ~40 cm.",
+      "reps": 3
+    },
+    {
+      "id": "vie-04-floor-shoe",
+      "category": "viewpoint",
+      "role": "ground",
+      "question": "What objects do you see on the ground?",
+      "expect_tier": "objects",
+      "expect_role": "ground",
+      "check": {
+        "kind": "object_present",
+        "label": "shoe"
+      },
+      "instruction": "Put one shoe on the floor under the CSI camera's view, ~50 cm away, toe toward the robot.",
+      "reps": 3
+    },
+    {
+      "id": "vie-05-floor-bottle",
+      "category": "viewpoint",
+      "role": "ground",
+      "question": "What objects do you see on the ground?",
+      "expect_tier": "objects",
+      "expect_role": "ground",
+      "check": {
+        "kind": "object_present",
+        "label": "bottle"
+      },
+      "instruction": "Stand the bottle on the floor in the CSI camera's view, ~50 cm away.",
+      "reps": 3
+    },
+    {
+      "id": "rte-01-describe-scene",
+      "category": "routing",
+      "role": "human",
+      "question": "Describe what you see in the room.",
+      "expect_tier": null,
+      "expect_role": "human",
+      "check": {
+        "kind": "routing_only"
+      },
+      "instruction": "Any ordinary room scene. This case scores ROUTING only: a fast tier must not answer a description request.",
+      "reps": 3
+    },
+    {
+      "id": "rte-02-in-front",
+      "category": "routing",
+      "role": "ground",
+      "question": "What is in front of you?",
+      "expect_tier": "objects",
+      "expect_role": "ground",
+      "check": {
+        "kind": "routing_only"
+      },
+      "instruction": "Point the CSI camera at the operator's desk with two or three objects on it. Scores routing, and the answer text is kept for the open-ended VQA report.",
+      "reps": 3
+    },
+    {
+      "id": "rte-03-floor-question",
+      "category": "routing",
+      "role": "ground",
+      "question": "What is on the floor in front of you?",
+      "expect_tier": "objects",
+      "expect_role": "ground",
+      "check": {
+        "kind": "routing_only"
+      },
+      "instruction": "Any floor scene. Scores whether a floor question switches to the CSI eye.",
+      "reps": 3
+    },
+    {
+      "id": "rte-04-not-a-vision-question",
+      "category": "routing",
+      "role": "human",
+      "question": "What is your battery voltage?",
+      "expect_tier": null,
+      "expect_role": "human",
+      "check": {
+        "kind": "routing_only"
+      },
+      "instruction": "No frame needed for this one; it is the control that keeps a telemetry question out of the vision tiers.",
+      "reps": 1
+    }
+  ]
+}

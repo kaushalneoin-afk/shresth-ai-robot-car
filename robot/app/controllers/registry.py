@@ -152,7 +152,7 @@ def _simulated_esp32_and_motor(
     from app.safety.gate import SafetyGate
     from app.safety.service import MotorService
 
-    sim_esp32 = SimulatedEsp32(battery_mv=7_800)
+    sim_esp32 = SimulatedEsp32(battery_mv=11_800)
     sim_esp32.open()
     link = Esp32LinkClient(sim_esp32, retries=1)
     link.open()
@@ -167,7 +167,9 @@ def _simulated_esp32_and_motor(
     def _context() -> SafetyContext:
         mv = hardware.battery.read_mv()
         sample = BatterySample.classify(mv, config.battery.low_voltage_mv,
-                                        config.battery.critical_voltage_mv)
+                                        config.battery.critical_voltage_mv,
+                                        plausible_min_mv=config.battery.plausible_min_mv,
+                                        plausible_max_mv=config.battery.plausible_max_mv)
         scan = hardware.ultrasonic.scan()
         return SafetyContext(
             battery_ok=sample.health is BatteryHealth.OK and mv is not None,
@@ -229,7 +231,9 @@ def _real_controllers(
     def _context() -> SafetyContext:
         mv = hardware.battery.read_mv()
         sample = BatterySample.classify(
-            mv, config.battery.low_voltage_mv, config.battery.critical_voltage_mv
+            mv, config.battery.low_voltage_mv, config.battery.critical_voltage_mv,
+            plausible_min_mv=config.battery.plausible_min_mv,
+            plausible_max_mv=config.battery.plausible_max_mv
         )
         scan = hardware.ultrasonic.scan()
         return SafetyContext(
@@ -252,7 +256,7 @@ def _real_controllers(
     from app.missions.planner import MissionPlanner
 
     mission = SimMissionController(
-        MissionPlanner(), MissionMemory(state_dir / "missions.json")
+        MissionPlanner(config.navigation), MissionMemory(state_dir / "missions.json")
     )
     ai = SimAIController(DEFAULT_INTENT_PROCESSOR, ollama=OllamaClient(timeout_s=5.0))
 
@@ -379,7 +383,7 @@ def build_controllers(
     from app.missions.planner import MissionPlanner
 
     mission = SimMissionController(
-        MissionPlanner(), MissionMemory(state_dir / "missions.json")
+        MissionPlanner(config.navigation), MissionMemory(state_dir / "missions.json")
     )
     ai = SimAIController(DEFAULT_INTENT_PROCESSOR, ollama=OllamaClient(timeout_s=5.0))
 

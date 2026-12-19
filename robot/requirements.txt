@@ -5,5 +5,4 @@ pyserial>=3.5
 psutil>=5.9     # host metrics for app.diagnostics.doctor
 
 # Optional extras (see pyproject.toml)
-# dashboard:  fastapi>=0.110  uvicorn>=0.29
 # vision:     numpy>=1.24

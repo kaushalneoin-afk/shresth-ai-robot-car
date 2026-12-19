@@ -20,7 +20,7 @@ controller:
 
   # Firmware tunables (consumed by esp32/firmware/robot_car/config/runtime.h).
   # obstacle_stop_cm: ESP32 last-line stop when any sonar reads at or below this.
-  obstacle_stop_cm: 15
+  obstacle_stop_cm: 30
   pwm_frequency_hz: 1000
   # Sonar temperature compensation for speed of sound (v = 331.3 + 0.606*T m/s).
   # Used in firmware to compute exact distance. Default 25°C if unspecified.
@@ -104,10 +104,9 @@ controller:
   status_led_pin: 2
 
 camera:
-  # OV5647 (Pi Camera Module Rev 1.3). NOT DETECTED during last inspection
-  # (no unicam node); needs re-check + reseat/flex before use.
+  # OV5647 (Pi Camera Module Rev 1.3). Lower ground camera on CSI Unicam.
   model: OV5647
-  enabled: false
+  enabled: true
   width: 640
   height: 480
   fps: 15

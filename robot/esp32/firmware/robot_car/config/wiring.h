@@ -3,12 +3,15 @@
 // Pin numbers are UNVERIFIED placeholder proposals until bench truth
 // is recorded in docs/HARDWARE_BASELINE.md.
 #pragma once
-#define FW_MOTOR_ENA_PIN 12
-#define FW_MOTOR_IN1_PIN 13
-#define FW_MOTOR_IN2_PIN 14
-#define FW_MOTOR_ENB_PIN 8
-#define FW_MOTOR_IN3_PIN 10
-#define FW_MOTOR_IN4_PIN 11
+// 2x BTS7960 modules, one per chassis side. Three lines each: the
+// bridged R_EN+L_EN enable, and the two direction/PWM inputs. The PWM
+// rides rpwm/lpwm, never the enable.
+#define FW_LEFT_EN_PIN 12
+#define FW_LEFT_RPWM_PIN 13
+#define FW_LEFT_LPWM_PIN 14
+#define FW_RIGHT_EN_PIN 15
+#define FW_RIGHT_RPWM_PIN 10
+#define FW_RIGHT_LPWM_PIN 11
 #define FW_BATTERY_ADC_PIN 9
 #define FW_ESTOP_BUTTON_PIN 1
 #define FW_STATUS_LED_PIN 2

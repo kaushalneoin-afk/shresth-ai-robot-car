@@ -44,14 +44,18 @@ def render_wiring(hw) -> str:
     c = hw.controller
     trig = [str(c.ultrasonic[label].trigger_pin) for label in SONAR_ORDER]
     echo = [str(c.ultrasonic[label].echo_pin) for label in SONAR_ORDER]
+    md = c.motor_driver
     lines = [
         HEADER.rstrip("\n"),
-        f"#define FW_MOTOR_ENA_PIN {c.l298n.ena.pin}",
-        f"#define FW_MOTOR_IN1_PIN {c.l298n.in1.pin}",
-        f"#define FW_MOTOR_IN2_PIN {c.l298n.in2.pin}",
-        f"#define FW_MOTOR_ENB_PIN {c.l298n.enb.pin}",
-        f"#define FW_MOTOR_IN3_PIN {c.l298n.in3.pin}",
-        f"#define FW_MOTOR_IN4_PIN {c.l298n.in4.pin}",
+        "// 2x BTS7960 modules, one per chassis side. Three lines each: the",
+        "// bridged R_EN+L_EN enable, and the two direction/PWM inputs. The PWM",
+        "// rides rpwm/lpwm, never the enable.",
+        f"#define FW_LEFT_EN_PIN {md.left.en.pin}",
+        f"#define FW_LEFT_RPWM_PIN {md.left.rpwm.pin}",
+        f"#define FW_LEFT_LPWM_PIN {md.left.lpwm.pin}",
+        f"#define FW_RIGHT_EN_PIN {md.right.en.pin}",
+        f"#define FW_RIGHT_RPWM_PIN {md.right.rpwm.pin}",
+        f"#define FW_RIGHT_LPWM_PIN {md.right.lpwm.pin}",
         f"#define FW_BATTERY_ADC_PIN {c.battery_adc_pin}",
         f"#define FW_ESTOP_BUTTON_PIN {c.estop_button_pin}",
         f"#define FW_STATUS_LED_PIN {c.status_led_pin}",
@@ -73,6 +77,15 @@ def render_runtime(hw, robot) -> str:
     # mv > 0 && mv <= threshold). Telemetry (BATTERY_RESP mV) keeps flowing.
     low_mv = battery.low_voltage_mv if battery.protect_motion else 0
     critical_mv = battery.critical_voltage_mv if battery.protect_motion else 0
+    # Sonar temperature for speed of sound compensation (v = 331.3 + 0.606*T m/s)
+    sonar_temp_c = getattr(c, 'sonar_temp_c', 25)
+
+    # Per-sensor calibration offsets (mm) from hardware.yaml ultrasonic config
+    offsets = []
+    for label in SONAR_ORDER:
+        mount = c.ultrasonic[label]
+        offsets.append(str(getattr(mount, 'calib_offset_mm', 0)))
+
     lines = [
         HEADER.rstrip("\n"),
         f"#define FW_UART_BAUD {c.baudrate}",
@@ -80,12 +93,30 @@ def render_runtime(hw, robot) -> str:
         f"#define FW_HEARTBEAT_TIMEOUT_MS {int(c.watchdog_timeout_s * 1000)}",
         f"#define FW_OBSTACLE_STOP_CM {c.obstacle_stop_cm}",
         f"#define FW_PWM_FREQUENCY_HZ {c.pwm_frequency_hz}",
+        "// Over-temperature on a BTS7960 latches off until the enable is taken",
+        "// low, so the firmware pulses both enables low for this long to recover",
+        "// a faulted side instead of accepting commands it cannot execute.",
+        f"#define FW_FAULT_CLEAR_MS {c.fault_clear_ms}",
         "// Battery ADC calibration (UNVERIFIED until bench-verified).",
         f"#define FW_ADC_FULLSCALE_MV {c.battery_adc_fullscale_mv}",
         f"#define FW_BATTERY_DIVIDER_X100 {c.battery_divider_x100}",
         "// Battery motion clamps disabled (protect_motion=false -> advisory only).",
         f"#define FW_BATTERY_LOW_MV {low_mv}",
         f"#define FW_BATTERY_CRITICAL_MV {critical_mv}",
+        "// The value BATTERY_RESP carries when the sense path is not reading the",
+        "// pack, so 'not measured' survives the wire instead of becoming a",
+        "// voltage. Mirrors BATTERY_UNAVAILABLE_MV in app/communication/protocol.py",
+        "// (the conformance test compares the two).",
+        "#define FW_BATTERY_UNAVAILABLE_MV 65535",
+        "// A divider output at or above this is the ADC rail, not this pack: a 2S",
+        "// cell cannot present it. Only the HIGH half of the Pi's plausible window",
+        "// is exported on purpose - the low half stays a real reading in firmware,",
+        "// because relabelling a flat pack 'unmeasured' would remove a hold.",
+        f"#define FW_BATTERY_UNSENSED_MV {battery.plausible_max_mv}",
+        "// Sonar temperature compensation for speed of sound (v = 331.3 + 0.606*T m/s).",
+        f"#define FW_SONAR_TEMP_C {sonar_temp_c}",
+        "// Per-sensor calibration offsets (mm) from hardware.yaml ultrasonic config.",
+        f"#define FW_SONAR_CALIB_OFFSETS_MM {{{', '.join(offsets)}}}",
         "",
     ]
     return "\n".join(lines)

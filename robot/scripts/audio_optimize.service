@@ -1,0 +1,13 @@
+[Unit]
+Description=SHRESTH AI Audio Optimization
+After=sound.target
+Wants=sound.target
+
+[Service]
+Type=oneshot
+ExecStart=/home/krptech/piebot/scripts/setup_audio.sh
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

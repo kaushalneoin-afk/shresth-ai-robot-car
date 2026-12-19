@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "../src/hal.h"
+#include "../src/motor_levels.h"
 #include "../src/status.h"
 
 using pie::u8;
@@ -38,25 +39,62 @@ public:
     bool brake_r = false;
     int brake_all_count = 0;
 
+    // The same command mapped through the header the Arduino HAL actually uses.
+    // Writing the GPIOs lives in arduino_hal.cpp, which needs Arduino.h and so
+    // is never compiled here: these levels are the only electrical claim that
+    // can be tested at all, and they are exactly the claims the BTS7960 swap
+    // changes (which line carries the duty, and that a brake holds the bridge
+    // powered instead of dropping it).
+    pie::ModuleLevels levels_l;
+    pie::ModuleLevels levels_r;
+    int disable_all_count = 0;
+    int delay_calls = 0;
+    u32 delay_total_ms = 0;
+
     void motorSet(const pie::MotorOut& out) override {
         int& duty = out.channel == 'L' ? duty_l : duty_r;
         int& dir = out.channel == 'L' ? dir_l : dir_r;
         bool& brake = out.channel == 'L' ? brake_l : brake_r;
+        pie::ModuleLevels& levels = out.channel == 'L' ? levels_l : levels_r;
         duty = out.duty0_100;
         dir = static_cast<int>(out.dir);
         brake = out.brake;
+        levels = pie::levelsFor(out);
     }
     void motorBrakeAll() override {
         ++brake_all_count;
+        pie::MotorOut out;
+        out.duty0_100 = 0;
+        out.dir = pie::MotorDir::STOP;
+        out.brake = true;
+        out.channel = 'L';
+        motorSet(out);
+        out.channel = 'R';
+        motorSet(out);
+    }
+    void motorDisableAll() override {
+        ++disable_all_count;
+        levels_l = pie::levelsDisabled();
+        levels_r = pie::levelsDisabled();
         duty_l = duty_r = 0;
         dir_l = dir_r = static_cast<int>(pie::MotorDir::STOP);
-        brake_l = brake_r = true;
+        brake_l = brake_r = false;
+    }
+    void delayMs(u32 ms) override {
+        ++delay_calls;
+        delay_total_ms += ms;
+        // Time really does pass across a blocking wait, and the watchdog is
+        // compared against millis(), so the mock spends it too.
+        now_ms += ms;
     }
 
     // --- battery -------------------------------------------------------- //
-    // Full-scale ADC (~13.3 V battery-equivalent with the 4.03x divider) so
-    // the healthy default never trips the critical-battery hold.
-    u16 adc_raw = 4095;
+    // A plausible 2S reading (2402 -> ~1935 mV at the pin -> ~7798 mV through
+    // the 4.03x divider), so the healthy default both avoids the critical hold
+    // AND is accepted as a real measurement. Full scale (4095) used to be the
+    // healthy default; it is now the disconnected-divider signature and the
+    // monitor answers it with the unavailable sentinel instead of a voltage.
+    u16 adc_raw = 2402;
     u16 readBatteryAdc() override { return adc_raw; }
 
     // --- sonar ---------------------------------------------------------- //

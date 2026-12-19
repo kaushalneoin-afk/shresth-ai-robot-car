@@ -28,9 +28,15 @@ from app.hardware.factory import HardwareBundle, build_hardware
 from app.safety.models import GateState, LinearAngular
 
 
-def build_registry(tmp_path: Path, mode: str = "dev") -> tuple[ControllerRegistry, RobotConfig]:
+def build_registry(
+    tmp_path: Path, mode: str = "dev", start_kick: bool | None = None,
+) -> tuple[ControllerRegistry, RobotConfig]:
     config = load_robot_config()
     config.mode = mode
+    if start_kick is not None:
+        # The kick contract is tested with the kick explicitly on or off, so a
+        # change to the shipped profile cannot silently void these assertions.
+        config.motion.start_kick_enabled = start_kick
     hardware_config = load_hardware_config()
     hardware: HardwareBundle = build_hardware(config, hardware_config)
     bus = EventBus()
@@ -72,9 +78,20 @@ class TestRegistryComposition:
             build_hardware(config, hardware_config)
 
 
+def _expected_first_frame(config: RobotConfig, kick: int) -> set[int]:
+    """Duty set expected on the FIRST frame of a start, from the config.
+
+    Staggered start holds one pair off so the two driver bridges do not take
+    starting current in the same instant (bench 2026-10-26: an equal-duty
+    command left one pair sitting still although both duties were on the wire).
+    Asserting the set, not the tuple, keeps the test blind to which side leads.
+    """
+    return {kick, 0} if config.motion.staggered_start_enabled else {kick}
+
+
 class TestMotorController:
     def test_move_approved_and_stop(self, tmp_path: Path) -> None:
-        registry, config = build_registry(tmp_path)
+        registry, config = build_registry(tmp_path, start_kick=True)
         decision = registry.motors.set_velocity(LinearAngular(linear_mps=0.3))
         assert decision.approved
         assert registry.motors.gate_state() is GateState.ARMED
@@ -82,8 +99,32 @@ class TestMotorController:
         # kicked to start_kick_duty to break stiction, then settles. Read the
         # value from the config so tuning the kick does not break this test.
         kick = config.motion.start_kick_duty
-        assert registry.esp32.last_motor == (kick, kick, False)
+        left, right, brake = registry.esp32.last_motor
+        # A channel held off by the stagger COASTS; it is never braked.
+        assert brake is False
+        assert {left, right} == _expected_first_frame(config, kick)
         registry.motors.stop()
+        registry.stop()
+
+    def test_both_channels_drive_together_once_the_stagger_elapses(
+        self, tmp_path: Path
+    ) -> None:
+        """The stagger is a start order, not a turn-taking scheme.
+
+        This is the property the bench was missing: after the delay, one frame
+        must carry the SAME live duty on both channels, so a `move forward`
+        command drives four wheels instead of two.
+        """
+        registry, _config = build_registry(tmp_path)
+        # Enough cycles for the stagger to expire AND the ramp to settle: the
+        # leading pair decays off its start kick while the held pair ramps up
+        # from coast, so they meet at the commanded duty a second or so later.
+        for _ in range(30):
+            registry.motors.set_velocity(LinearAngular(linear_mps=0.3))
+        left, right, brake = registry.esp32.last_motor
+        assert brake is False
+        assert left == right > 0
+        assert registry.motors.service.controller.stagger_active is False
         registry.stop()
 
     def test_estop_latches_gate(self, tmp_path: Path) -> None:
@@ -104,7 +145,7 @@ class TestMotorController:
 
     def test_veto_does_not_transmit_a_start_kick(self, tmp_path: Path) -> None:
         """A safety veto must brake without ever sending the kick duty."""
-        registry, _ = build_registry(tmp_path)
+        registry, _ = build_registry(tmp_path, start_kick=True)
         registry.ultrasonic.backend.set_scenario({"front_center": 5.0})
         registry.motors.set_velocity(LinearAngular(linear_mps=0.1))
         assert registry.esp32.last_motor == (0, 0, True)
@@ -114,7 +155,7 @@ class TestMotorController:
         self, tmp_path: Path
     ) -> None:
         """After a veto, reopening the gate must not replay an armed kick."""
-        registry, config = build_registry(tmp_path)
+        registry, config = build_registry(tmp_path, start_kick=True)
         registry.ultrasonic.backend.set_scenario({"front_center": 5.0})
         registry.motors.set_velocity(LinearAngular(linear_mps=0.1))
         assert not registry.motors.service.controller.kick_active
@@ -124,7 +165,9 @@ class TestMotorController:
         registry.motors.set_velocity(LinearAngular(linear_mps=0.1))
         assert registry.motors.service.controller.kick_active is True
         kick = config.motion.start_kick_duty
-        assert registry.esp32.last_motor == (kick, kick, False)
+        left, right, brake = registry.esp32.last_motor
+        assert brake is False
+        assert {left, right} == _expected_first_frame(config, kick)
         registry.stop()
 
 
@@ -137,8 +180,14 @@ class TestSensorControllers:
         registry.stop()
 
     def test_battery_reading(self, tmp_path: Path) -> None:
-        registry, _ = build_registry(tmp_path)
-        assert registry.battery.read_mv() == 7_800
+        registry, config = build_registry(tmp_path)
+        # Asserted against the configured window, not a literal millivolt value:
+        # this bench's live pack was re-dimensioned from 2S to 3S, and a test that
+        # pins one chemistry fails on a board configured for the other. What the
+        # test owes is that the simulated pack presents as a READABLE, HEALTHY one.
+        mv = registry.battery.read_mv()
+        batt = config.battery
+        assert batt.plausible_min_mv < mv < batt.plausible_max_mv
         assert registry.battery.ok() is True
         registry.stop()
 
@@ -150,10 +199,12 @@ class TestSensorControllers:
         registry.stop()
 
     def test_esp32_controller(self, tmp_path: Path) -> None:
-        registry, _ = build_registry(tmp_path)
+        registry, config = build_registry(tmp_path)
         assert registry.esp32.ping() is True
         assert registry.esp32.heartbeat_ok() is True
-        assert registry.esp32.read_battery_mv() == 7_800
+        # Same reason as test_battery_reading: the window, not a literal voltage.
+        assert registry.esp32.read_battery_mv() < config.battery.plausible_max_mv
+        assert registry.esp32.read_battery_mv() > 0
         assert set(registry.esp32.read_sonar()) == {"front_left", "front_center",
                                                     "front_right", "rear"}
         registry.stop()
@@ -176,6 +227,27 @@ class TestNavigationController:
         assert registry.navigation.path_clear("front") is False
         decision = registry.navigation.drive(LinearAngular(linear_mps=0.2))
         assert not decision.approved
+        registry.stop()
+
+    def test_unknown_clearance_is_never_called_clear(self, tmp_path: Path) -> None:
+        # The regression: `path_clear` used to answer True for a beam that never
+        # echoed, which made the Pi plan a move the ESP32 would refuse.
+        registry, _ = build_registry(tmp_path)
+        registry.ultrasonic.backend.set_scenario({"front_center": None})
+        assert registry.navigation.path_clear("front") is False
+        registry.ultrasonic.backend.set_scenario({"rear": None})
+        assert registry.navigation.path_clear("rear") is False
+        registry.stop()
+
+    def test_has_route_is_false_until_a_route_is_loaded(self, tmp_path: Path) -> None:
+        from app.navigation.models import Waypoint
+
+        registry, _ = build_registry(tmp_path)
+        assert registry.navigation.has_route() is False
+        registry.navigation.route([Waypoint(label="kitchen", x_m=1.0, y_m=0.0)])
+        assert registry.navigation.has_route() is True
+        registry.navigation.engine.fsm.reset()  # LOST/STUCK clears the plan
+        assert registry.navigation.has_route() is False
         registry.stop()
 
     def test_avoid_action_returns_intent(self, tmp_path: Path) -> None:

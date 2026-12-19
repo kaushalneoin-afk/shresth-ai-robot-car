@@ -29,12 +29,19 @@ class SimulationFlag(str, Enum):
 
 @dataclass
 class Waypoint:
-    """One destination in robot-local Cartesian metres."""
+    """One destination in robot-local Cartesian metres.
+
+    `source` says where the numbers came from, and it is load-bearing: the
+    runtime will not step a route whose waypoints are not `"configured"`,
+    because the planner's built-in coordinates are placeholders that nobody
+    measured on any floor.
+    """
 
     label: str
     x_m: float
     y_m: float
     tolerance_m: float = 0.2
+    source: str = "simulated"
 
     def distance_to(self, pose: Pose) -> float:
         return math.hypot(self.x_m - pose.x_m, self.y_m - pose.y_m)

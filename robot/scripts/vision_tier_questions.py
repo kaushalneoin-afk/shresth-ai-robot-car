@@ -37,6 +37,8 @@ QUESTIONS = [
     "Is there a person in front of you?",
     "What is in front of you?",
     "What is this object?",
+    "Is this a cup?",
+    "Is this a box?",
     "Describe what you see.",
 ]
 

@@ -88,6 +88,37 @@ static void testEncodeGoldens() {
     CHECK(std::memcmp(pong.data(), expect_pong, sizeof(expect_pong)) == 0);
 }
 
+// The wire is SYNC1 SYNC2 type seq len payload crc, so a full payload needs
+// MAX_PAYLOAD + 6 bytes and every caller sizes its buffer from MAX_FRAME_WIRE.
+// That constant was a literal 64 - two bytes short - which made encode_frame()
+// write off the end of RobotBrain::emit()'s stack array for any reply of 59
+// payload bytes or more. The host harness segfaulted the moment the SELF_TEST
+// line passed that length. This pins the arithmetic so the constant cannot
+// drift back to a round number.
+static void testMaxFrameWireSizing() {
+    CHECK(pie::MAX_FRAME_WIRE == pie::MAX_PAYLOAD + 6);
+
+    std::vector<u8> full(pie::MAX_PAYLOAD, 0x5A);
+    std::vector<u8> out(static_cast<size_t>(pie::MAX_FRAME_WIRE), 0x00);
+    const int n = pie::encode_frame(pie::FT_DIAG_RESP, 3, full.data(),
+                                   pie::MAX_PAYLOAD, out.data());
+    CHECK(n == pie::MAX_PAYLOAD + 6);
+
+    // Nothing may be written past the returned length.
+    for (size_t i = static_cast<size_t>(n); i < out.size(); ++i) {
+        CHECK(out[i] == 0x00);
+    }
+
+    // Round-trips through the decoder, which is what the Pi actually does.
+    auto back = decodeAll(out);
+    CHECK(back.size() == 1);
+    if (back.size() == 1) {
+        CHECK(back[0].frame_type == pie::FT_DIAG_RESP);
+        CHECK(back[0].payload_len == pie::MAX_PAYLOAD);
+        CHECK(back[0].payload[pie::MAX_PAYLOAD - 1] == 0x5A);
+    }
+}
+
 static void testDecoder() {
     auto ping = encode(pie::FT_PING, 3, {});
     auto dec = decodeAll(ping);
@@ -174,6 +205,85 @@ static void testMotorClamp() {
     CHECK(hal.brake_l && hal.brake_r);
 }
 
+// The BTS7960 state table, asserted as line levels rather than as intent. This
+// covers the mapping; tests/host_arduino_hal.cpp additionally drives the real
+// arduino_hal.cpp GPIO writes under Arduino-macro names, so the electrical
+// contract is checked both as data and as the code that gets flashed.
+static void testBts7960Levels() {
+    MockHal hal;
+    pie::MotorDriver drv(hal);
+
+    drv.setDuties(60, 0, false);
+    // Forward: the duty rides RPWM, LPWM stays low, the module is enabled.
+    CHECK(hal.levels_l.enable);
+    CHECK(hal.levels_l.rpwm == pie::Line::Pwm);
+    CHECK(hal.levels_l.lpwm == pie::Line::Low);
+    CHECK(hal.levels_l.duty0_100 == 60);
+    // The idle side of a moving chassis coasts - enabled with both lines low.
+    // It is deliberately NOT the same thing as a brake, which the L298N map
+    // this replaced could not express: it dropped the enable and so freewheeled
+    // on every safety stop while reporting a brake.
+    CHECK(hal.levels_r.enable);
+    CHECK(hal.levels_r.rpwm == pie::Line::Low);
+    CHECK(hal.levels_r.lpwm == pie::Line::Low);
+
+    drv.setDuties(0, -40, false);
+    // Reverse: the duty moves to LPWM, and its magnitude is the duty, not a sign.
+    CHECK(hal.levels_r.rpwm == pie::Line::Low);
+    CHECK(hal.levels_r.lpwm == pie::Line::Pwm);
+    CHECK(hal.levels_r.duty0_100 == 40);
+
+    drv.brakeAll();
+    // Brake: both lines HIGH with the enable raised, and no PWM left on either.
+    CHECK(hal.levels_l.enable && hal.levels_r.enable);
+    CHECK(hal.levels_l.rpwm == pie::Line::High);
+    CHECK(hal.levels_l.lpwm == pie::Line::High);
+    CHECK(hal.levels_l.duty0_100 == 0);
+    CHECK(hal.levels_r.rpwm == pie::Line::High);
+    CHECK(hal.levels_r.lpwm == pie::Line::High);
+    CHECK(hal.levels_r.duty0_100 == 0);
+
+    // Unarmed is the only state the enable can be in that a latched fault
+    // recognises, and it parks both direction lines with it.
+    hal.motorDisableAll();
+    CHECK(!hal.levels_l.enable && !hal.levels_r.enable);
+    CHECK(hal.levels_l.rpwm == pie::Line::Low && hal.levels_l.lpwm == pie::Line::Low);
+}
+
+// Over-temperature on a BTS7960 latches off and stays off until the enable is
+// cycled low, so every start opens with that pulse. Without it a side that
+// tripped mid-run drags on the other wheel forever while every frame is ACKed -
+// the exact "accepted, no fault, one wheel turning" shape this chassis has
+// already produced twice.
+static void testLatchClearOnStart() {
+    MockHal hal;
+    pie::MotorDriver drv(hal);
+
+    drv.setDuties(70, 70, false);
+    CHECK(hal.disable_all_count == 1);
+    CHECK(hal.delay_total_ms == FW_FAULT_CLEAR_MS);
+    CHECK(hal.delay_calls == 1);
+
+    // Once per start, not once per frame: a ramp sends many in a row and the
+    // pulse would otherwise stall the loop between each one.
+    drv.setDuties(80, 80, false);
+    drv.setDuties(90, 90, false);
+    CHECK(hal.disable_all_count == 1);
+    CHECK(hal.delay_total_ms == FW_FAULT_CLEAR_MS);
+    CHECK(hal.levels_l.duty0_100 == 90);
+
+    // A stop re-arms it, because the run that follows is a new start.
+    drv.brakeAll();
+    drv.setDuties(50, 0, false);
+    CHECK(hal.disable_all_count == 2);
+
+    // A zero-duty frame asks for nothing, so it spends nothing.
+    drv.brakeAll();
+    drv.setDuties(0, 0, false);
+    CHECK(hal.disable_all_count == 2);
+    CHECK(hal.delay_total_ms == 2 * FW_FAULT_CLEAR_MS);
+}
+
 // ---------------------------------------------------------------------------
 // RobotBrain end-to-end
 // ---------------------------------------------------------------------------
@@ -186,9 +296,10 @@ static void runLoop(MockHal& hal, pie::RobotBrain& brain) {
     brain.loop();
 }
 
-// Settle-spaced loops so every sensor receives its first measurement. The
-// fail-closed sonar rule refuses motion until ALL four report valid, so tests
-// that expect a motor ACK must prime the full sweep first.
+// Settle-spaced loops so every sensor receives its first measurement. A channel
+// that has never echoed is a fault the motors will not move under (see
+// testUnprovenChannelHoldsMotion), so tests that expect a motor ACK must prime
+// the full sweep first.
 static void primeSonars(MockHal& hal, pie::RobotBrain& brain) {
     for (int i = 0; i < FW_SONAR_COUNT; ++i) {
         hal.advance(50);
@@ -277,7 +388,7 @@ static void testBrain() {
     frames = decodeAll(hal.tx);
     CHECK(frames.size() == 1 && frames[0].frame_type == pie::FT_ACK);
 
-    // 2b. Prime every sonar (fail-closed: motion requires all four valid).
+    // 2b. Prime every sonar (motion requires all four to have echoed once).
     primeSonars(hal, brain);
 
     // 3. Valid MOTOR -> ACK, duties applied.
@@ -377,7 +488,7 @@ static void testBrain() {
     CHECK(!brain.obstacleStopActive());
 }
 
-static void testSonarFailClosed() {
+static void testProvenBeamSilenceIsOpenSpace() {
     MockHal hal;
     pie::RobotBrain brain(hal);
     brain.setup();
@@ -395,12 +506,15 @@ static void testSonarFailClosed() {
     CHECK(!brain.sonarFaultActive());
     CHECK(!brain.obstacleStopActive());
 
-    // 2. A single sensor timing out -> SONAR_TIMEOUT -> invalid -> fault.
+    // 2. One beam loses its target. The snapshot still says invalid, and the
+    //    fault is NOT raised: this beam answered a moment ago, so its wire,
+    //    divider and transducer are proven and the silence means "empty".
     hal.sonar_vals = {pie::SONAR_TIMEOUT, 100, 100, 100};
     primeSonars(hal, brain);
-    CHECK(brain.sonarFaultActive());
+    CHECK(!brain.sonarFaultActive());
 
-    // 3. SONAR_ALL echoes the fault: sensor 0 = 0xFFFF, bitmap bit 0 clear.
+    // 3. SONAR_ALL still reports the truth about it: sensor 0 = 0xFFFF, bitmap
+    //    bit 0 clear. "No echo" is never published to the Pi as a distance.
     sendFrame(hal, encode(pie::FT_SONAR_ALL, 3, {}));
     runLoop(hal, brain);
     frames = decodeAll(hal.tx);
@@ -410,21 +524,21 @@ static void testSonarFailClosed() {
     CHECK((frames[0].payload[8] & 0x01) == 0);          // sensor 0 invalid
     CHECK((frames[0].payload[8] & 0x0E) == 0x0E);       // sensors 1..3 valid
 
-    // 4. STATUS flags SF_SONAR_FAULT.
+    // 4. STATUS raises no sonar fault for a beam that is merely empty.
     sendFrame(hal, encode(pie::FT_STATUS, 4, {}));
     runLoop(hal, brain);
     frames = decodeAll(hal.tx);
     CHECK(frames.size() == 1 && frames[0].frame_type == pie::FT_STATUS);
-    CHECK((frames[0].payload[0] & pie::SF_SONAR_FAULT) != 0);
+    CHECK((frames[0].payload[0] & pie::SF_SONAR_FAULT) == 0);
 
-    // 5. MOTOR while the sonar safety hold is active -> NACK + brake.
+    // 5. MOTOR is approved with that beam open. This is the bug the operator
+    //    reported: a robot in an open room used to be unable to move at all.
     sendFrame(hal, encode(pie::FT_MOTOR, 5, {20, 20, 0}));
     runLoop(hal, brain);
     frames = decodeAll(hal.tx);
-    CHECK(frames.size() == 1 && frames[0].frame_type == pie::FT_NACK);
-    CHECK(hal.brake_l && hal.brake_r);
+    CHECK(frames.size() == 1 && frames[0].frame_type == pie::FT_ACK);
 
-    // 6. Recovery: all sensors valid again -> fault clears, motion approved.
+    // 6. The echo coming back changes nothing about the allowance.
     hal.sonar_vals = {100, 100, 100, 100};
     primeSonars(hal, brain);
     sendFrame(hal, encode(pie::FT_MOTOR, 6, {15, 15, 0}));
@@ -433,14 +547,77 @@ static void testSonarFailClosed() {
     CHECK(frames.size() == 1 && frames[0].frame_type == pie::FT_ACK);
     CHECK(!brain.sonarFaultActive());
 
-    // 7. Valid but <= 15 cm -> obstacle hold regardless of the fault rule.
-    hal.sonar_vals = {10, 10, 10, 10};
+    // 7. A measured 10 cm on that very same channel halts the chassis. The
+    //    relaxation is about liveness, never about clearance.
+    hal.sonar_vals = {10, 100, 100, 100};
     primeSonars(hal, brain);
     CHECK(brain.obstacleStopActive());
     sendFrame(hal, encode(pie::FT_MOTOR, 7, {10, 10, 0}));
     runLoop(hal, brain);
     frames = decodeAll(hal.tx);
     CHECK(frames.size() == 1 && frames[0].frame_type == pie::FT_NACK);
+    CHECK(hal.brake_l && hal.brake_r);
+}
+
+// A beam that has NEVER echoed is still refused, exactly as hard as before. The
+// 2.3.0 relaxation buys open space, not a half-working sonar array: with no echo
+// since boot the board cannot vouch for that trigger pin, wire, divider or
+// transducer, and driving past it is driving blind.
+static void testUnprovenChannelHoldsMotion() {
+    MockHal hal;
+    pie::RobotBrain brain(hal);
+    brain.setup();
+
+    sendFrame(hal, encode(pie::FT_HEARTBEAT, 1, {}));
+    runLoop(hal, brain);
+
+    // 1. Power-on with no echo anywhere: unproven on all four faces.
+    hal.sonar_vals = {pie::SONAR_TIMEOUT, pie::SONAR_TIMEOUT, pie::SONAR_TIMEOUT,
+                      pie::SONAR_TIMEOUT};
+    primeSonars(hal, brain);
+    CHECK(brain.sonarFaultActive());
+
+    // 2. STATUS carries the fault the brake was applied under, not a second
+    //    reading of the same condition.
+    sendFrame(hal, encode(pie::FT_STATUS, 2, {}));
+    runLoop(hal, brain);
+    auto frames = decodeAll(hal.tx);
+    CHECK(frames.size() == 1 && frames[0].frame_type == pie::FT_STATUS);
+    CHECK((frames[0].payload[0] & pie::SF_SONAR_FAULT) != 0);
+
+    // 3. MOTOR while a channel is unproven -> NACK + brake.
+    sendFrame(hal, encode(pie::FT_MOTOR, 3, {20, 20, 0}));
+    runLoop(hal, brain);
+    frames = decodeAll(hal.tx);
+    CHECK(frames.size() == 1 && frames[0].frame_type == pie::FT_NACK);
+    CHECK(hal.brake_l && hal.brake_r);
+
+    // 4. Three beams have still never answered while one clearly works: held.
+    hal.sonar_vals = {100, pie::SONAR_TIMEOUT, pie::SONAR_TIMEOUT,
+                      pie::SONAR_TIMEOUT};
+    primeSonars(hal, brain);
+    CHECK(brain.sonarFaultActive());
+    sendFrame(hal, encode(pie::FT_MOTOR, 4, {20, 20, 0}));
+    runLoop(hal, brain);
+    frames = decodeAll(hal.tx);
+    CHECK(frames.size() == 1 && frames[0].frame_type == pie::FT_NACK);
+
+    // 5. Every face echoes once, then all four go silent together. The array is
+    //    proven, so this is a robot in the middle of an empty room, and it may
+    //    drive. The proof is per channel: nothing here trusts a beam on the
+    //    strength of its neighbours.
+    hal.sonar_vals = {100, 100, 100, 100};
+    primeSonars(hal, brain);
+    CHECK(!brain.sonarFaultActive());
+    hal.sonar_vals = {pie::SONAR_TIMEOUT, pie::SONAR_TIMEOUT, pie::SONAR_TIMEOUT,
+                      pie::SONAR_TIMEOUT};
+    primeSonars(hal, brain);
+    CHECK(!brain.sonarFaultActive());
+    CHECK(!brain.obstacleStopActive());
+    sendFrame(hal, encode(pie::FT_MOTOR, 5, {20, 20, 0}));
+    runLoop(hal, brain);
+    frames = decodeAll(hal.tx);
+    CHECK(frames.size() == 1 && frames[0].frame_type == pie::FT_ACK);
 }
 
 static void testDiagAndTelemetry() {
@@ -459,6 +636,29 @@ static void testDiagAndTelemetry() {
         CHECK(frames[0].seq == sub);
         CHECK(frames[0].payload[0] == sub);
         CHECK(frames[0].payload_len >= 2);
+    }
+
+    // The longest SELF_TEST line the firmware can produce is exactly 59
+    // characters - the same as the DIAG buffer's truncation point. If the line
+    // ever grows past it, what the operator loses is the tail of `halted=`,
+    // which is the one word saying whether the chip is holding the wheels.
+    sendFrame(hal, encode(pie::FT_DIAG, 90, {0x05}));
+    runLoop(hal, brain);
+    auto st = decodeAll(hal.tx);
+    CHECK(st.size() == 1);
+    if (st.size() == 1) {
+        std::string self_test(st[0].payload + 1, st[0].payload + st[0].payload_len);
+        CHECK(self_test.size() <= pie::MAX_PAYLOAD - 1);
+        const bool ends_whole =
+            self_test.size() >= 9 &&
+            (self_test.compare(self_test.size() - 10, 10, "halted=yes") == 0 ||
+             self_test.compare(self_test.size() - 9, 9, "halted=no") == 0);
+        CHECK(ends_whole);
+        // Nothing has advanced the mock clock yet, so no ADC sample exists and
+        // the reply must carry the sentinel rather than an invented voltage -
+        // and `sense=` has to say so, because the number alone does not.
+        CHECK(self_test.find("battery_mv=65535") != std::string::npos);
+        CHECK(self_test.find("sense=unavailable") != std::string::npos);
     }
 
     // Unknown DIAG subcommand -> NACK.
@@ -507,17 +707,141 @@ static void testDiagAndTelemetry() {
 #endif
 }
 
+// ---------------------------------------------------------------------------
+// battery sense path: "not measured" must never become a voltage
+// ---------------------------------------------------------------------------
+// The divider on this bench is disconnected and the pack is monitored with a
+// multimeter, so the ADC pin floats to the rail. Before this rule the firmware
+// reported ~13.3 V from a pin touching nothing, and the Pi classified that as
+// a healthy pack. Full scale and zero are now the DISCONNECTED signature; a
+// low-but-plausible number stays a real reading, because relabelling a flat
+// pack "unmeasured" would hand back permission to run.
+static void testBatterySensePath() {
+    // Rail-saturated: after the bad-sample limit the monitor publishes the
+    // sentinel and no hold flag.
+    {
+        MockHal hal;
+        hal.adc_raw = 4095;
+        pie::BatteryMonitor mon(hal);
+        for (int i = 0; i < pie::BATTERY_BAD_LIMIT; ++i) {
+            hal.advance(pie::BATTERY_SAMPLE_MS);
+            mon.tick(hal.millis());
+        }
+        CHECK(mon.mV() == FW_BATTERY_UNAVAILABLE_MV);
+        CHECK(mon.unavailable());
+        CHECK(!mon.low());
+        CHECK(!mon.critical());
+    }
+
+    // A rejected sample must not bleed into the smoother. One floating reading
+    // after a good one leaves the last real voltage standing rather than
+    // creeping toward full scale.
+    {
+        MockHal hal;
+        hal.adc_raw = 2402;  // ~7798 mV through the 4.03x divider
+        pie::BatteryMonitor mon(hal);
+        for (int i = 0; i < 20; ++i) {
+            hal.advance(pie::BATTERY_SAMPLE_MS);
+            mon.tick(hal.millis());
+        }
+        CHECK(!mon.unavailable());
+        CHECK(mon.mV() > 7000 && mon.mV() < 8500);
+        const u16 settled = mon.mV();
+
+        hal.adc_raw = 4095;
+        hal.advance(pie::BATTERY_SAMPLE_MS);
+        mon.tick(hal.millis());
+        CHECK(mon.mV() == settled);
+        CHECK(!mon.unavailable());
+
+        // Two more rejections reach the limit and the reading is withdrawn.
+        hal.advance(pie::BATTERY_SAMPLE_MS);
+        mon.tick(hal.millis());
+        hal.advance(pie::BATTERY_SAMPLE_MS);
+        mon.tick(hal.millis());
+        CHECK(mon.mV() == FW_BATTERY_UNAVAILABLE_MV);
+
+        // A divider that comes back must be believed again, immediately and
+        // without easing through the EMA from the sentinel.
+        hal.adc_raw = 2402;
+        hal.advance(pie::BATTERY_SAMPLE_MS);
+        mon.tick(hal.millis());
+        CHECK(!mon.unavailable());
+        CHECK(mon.mV() > 7000 && mon.mV() < 8500);
+    }
+
+    // Zero is also "not reading": a genuinely connected pack cannot present
+    // 0 mV to a correctly calculated divider, and 0 was previously reported as
+    // a real (and critical) voltage.
+    {
+        MockHal hal;
+        hal.adc_raw = 0;
+        pie::BatteryMonitor mon(hal);
+        for (int i = 0; i < pie::BATTERY_BAD_LIMIT; ++i) {
+            hal.advance(pie::BATTERY_SAMPLE_MS);
+            mon.tick(hal.millis());
+        }
+        CHECK(mon.unavailable());
+    }
+
+    // A low-but-plausible reading stays a measurement.
+    {
+        MockHal hal;
+        hal.adc_raw = 1000;  // ~3248 mV - far below any 2S floor
+        pie::BatteryMonitor mon(hal);
+        for (int i = 0; i < 20; ++i) {
+            hal.advance(pie::BATTERY_SAMPLE_MS);
+            mon.tick(hal.millis());
+        }
+        CHECK(!mon.unavailable());
+        CHECK(mon.mV() > 3000 && mon.mV() < 3500);
+#if FW_BATTERY_CRITICAL_MV > 0
+        // Only asserted while the interlock is live; protect_motion=false
+        // regenerates the thresholds to 0, which makes every level hold inert.
+        CHECK(mon.critical());
+#endif
+    }
+
+    // The wire keeps the distinction. BATTERY_RESP for a floating pin carries
+    // the sentinel, so app/communication/protocol.py's parse_battery yields
+    // None rather than 65535 mV.
+    {
+        MockHal hal;
+        pie::RobotBrain brain(hal);
+        brain.setup();
+        hal.adc_raw = 4095;
+        for (int i = 0; i < pie::BATTERY_BAD_LIMIT + 2; ++i) {
+            hal.advance(200);
+            runLoop(hal, brain);
+        }
+        sendFrame(hal, encode(pie::FT_BATTERY_POLL, 40, {}));
+        runLoop(hal, brain);
+        auto frames = decodeAll(hal.tx);
+        CHECK(frames.size() == 1);
+        CHECK(frames[0].frame_type == pie::FT_BATTERY_RESP);
+        CHECK(frames[0].payload_len == 2);
+        const u16 wire = static_cast<u16>(frames[0].payload[0]) |
+                         (static_cast<u16>(frames[0].payload[1]) << 8);
+        CHECK(wire == FW_BATTERY_UNAVAILABLE_MV);
+    }
+}
+
 int main() {
     testCrc();
     testEncodeGoldens();
+    testMaxFrameWireSizing();
     testDecoder();
     testWatchdog();
     testMotorClamp();
+    testBts7960Levels();
+    testLatchClearOnStart();
     testBrain();
-    testSonarFailClosed();
+    testProvenBeamSilenceIsOpenSpace();
+    testUnprovenChannelHoldsMotion();
     testSonarSchedulerNeverBlocksLoop();
     testSonarRangeRejection();
     testDiagAndTelemetry();
+    testBatterySensePath();
 
     // Python cross-check stream: "ENC <type> <seq> <hex>". The pytest wrapper
     // re-encodes the same frames with app/communication/protocol.py and must

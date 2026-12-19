@@ -9,7 +9,8 @@ Bench divider for the 2S pack: 1k ohm upper + 330 ohm lower.
 Actual ratio = (1000 + 330) / 330 = 4.0303... -> divider_x100 = 403.
 """
 
-from app.config.loader import load_hardware_config
+from app.config.loader import load_hardware_config, load_robot_config
+from app.diagnostics.battery import BatteryHealth, BatterySample
 
 FULL_SCALE_MV = 3300
 DIVIDER_X100 = 403
@@ -74,3 +75,61 @@ def test_old_divider_200_would_have_misread_saturation():
     # battery far above full voltage; 403 is the correct conversion.
     mv_old = firmware_battery_mv(4095, divider_x100=200)
     assert mv_old == 6598
+
+
+# --------------------------------------------------------------------------- #
+# The Pi-side verdict for those same numbers, with the divider DISCONNECTED
+# (the bench state measured 2026-10-18: nothing is wired to GPIO9).
+# --------------------------------------------------------------------------- #
+
+
+def _classify(mv):
+    cfg = load_robot_config().battery
+    return BatterySample.classify(
+        mv, cfg.low_voltage_mv, cfg.critical_voltage_mv,
+        plausible_min_mv=cfg.plausible_min_mv, plausible_max_mv=cfg.plausible_max_mv)
+
+
+def test_a_floating_pin_is_not_reported_as_a_charged_pack():
+    # raw=4095 through the 403 divider is 13294 mV. Above the window, so the
+    # answer is "not measured" rather than a green 8.4 V line.
+    sample = _classify(firmware_battery_mv(4095))
+    assert sample.health is BatteryHealth.UNKNOWN
+    assert "not a voltage" in sample.note
+
+
+def test_a_groundedReader_is_not_reported_as_an_empty_pack():
+    sample = _classify(firmware_battery_mv(0))
+    assert sample.health is BatteryHealth.UNKNOWN
+    assert sample.voltage_mv == 0  # the number is kept, the verdict is not
+
+
+def test_a_real_pack_voltage_still_gets_a_real_verdict():
+    for mv in (6_500, 6_000, 7_800):
+        assert _classify(mv).health is not BatteryHealth.UNKNOWN
+
+
+def test_no_reading_says_so_instead_of_naming_a_cause():
+    # Once the firmware sentinel went live, None stopped meaning only "there is
+    # no monitor" - it also means "the chip answered and the sense path is not
+    # reading the pack". The note must not claim to know which.
+    sample = _classify(None)
+    assert sample.health is BatteryHealth.UNKNOWN
+    assert sample.voltage_mv is None
+    assert "unavailable" in sample.note
+    assert "monitor" not in sample.note
+
+
+def test_the_window_is_wider_than_the_protection_thresholds():
+    # A guard that flagged a genuinely flat pack as "unmeasured" would hide a
+    # real fault behind a diagnostic. The window must bracket both thresholds.
+    cfg = load_robot_config().battery
+    assert cfg.plausible_min_mv < cfg.critical_voltage_mv
+    assert cfg.plausible_max_mv > cfg.full_voltage_mv
+
+
+def test_the_window_spans_a_2s_pack_measured_by_the_multimeter():
+    cfg = load_robot_config().battery
+    for mv in (6_200, 7_400, 8_400):
+        assert cfg.plausible_min_mv <= mv <= cfg.plausible_max_mv
+
