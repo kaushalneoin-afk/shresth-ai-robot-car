@@ -1,0 +1,90 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "shresth-ai-robot-car"
+version = "2.4.1"
+description = "SHRESTH AI (PieBot) — Autonomous Raspberry Pi 4B + ESP32 voice-interactive robot with dual BTS7960 43A drivers, 4x HC-SR04 sonar, local Ollama LLM, Vosk STT & deterministic SafetyGate"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [
+    { name = "Kaushal Pandey", email = "239318007+kaushalneoin-afk@users.noreply.github.com" },
+]
+keywords = [
+    "robotics",
+    "autonomous-vehicle",
+    "raspberry-pi",
+    "esp32",
+    "ollama",
+    "voice-ai",
+    "safety-critical",
+    "bts7960",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Education",
+    "Intended Audience :: Science/Research",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Scientific/Engineering :: Robotics",
+]
+dependencies = [
+    "pydantic>=2.0",
+    "PyYAML>=6.0",
+    "pyserial>=3.5",
+    "psutil>=5.9",
+]
+
+[project.optional-dependencies]
+vision = ["numpy>=1.24"]
+remote = ["paramiko>=3.4"]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23",
+    "ruff>=0.5",
+    "numpy>=1.24",
+    "paramiko>=3.4",
+]
+
+[project.urls]
+Homepage = "https://kaushalpandey.co.in/projects/shresth-ai-robot-car/"
+Repository = "https://github.com/kaushalneoin-afk/shresth-ai-robot-car"
+Documentation = "https://github.com/kaushalneoin-afk/shresth-ai-robot-car/blob/main/docs/ARCHITECTURE.md"
+Issues = "https://github.com/kaushalneoin-afk/shresth-ai-robot-car/issues"
+
+[project.scripts]
+shresth = "app.cli:main"
+piebot = "app.cli:main"
+
+[tool.setuptools]
+package-dir = { "app" = "robot/app" }
+
+[tool.setuptools.packages.find]
+where = ["robot"]
+include = ["app*"]
+
+[tool.pytest.ini_options]
+testpaths = ["robot/tests"]
+pythonpath = ["robot"]
+addopts = "-ra"
+markers = [
+    "simulated: test runs against simulated backends only",
+    "isolated: test performs no network/OS interactions outside the workspace",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B"]
+ignore = ["UP006"]

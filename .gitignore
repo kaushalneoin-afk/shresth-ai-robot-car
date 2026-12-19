@@ -1,4 +1,12 @@
-# Python
+# Environment & secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+.ssh/
+
+# Python caches & virtual environments
 __pycache__/
 *.py[cod]
 *.egg-info/
@@ -6,23 +14,40 @@ __pycache__/
 build/
 dist/
 .venv/
+venv/
+piebot-venv/
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/
+.coverage
+htmlcov/
 
-# Logs and runtime state (keep .gitkeep)
-logs/*.log
-state/
+# Runtime logs, state, and private biometric face enrollments
+logs/
 *.log
+*.log.*
+robot/logs/*
+!robot/logs/.gitkeep
+robot/person/*
+!robot/person/.gitkeep
+robot/person_live/*
+!robot/person_live/.gitkeep
+robot/state/
+robot/see/
+robot/.deploy-diff/
+*.tgz
+*.tar.gz
 
-# Local dev environment overrides
-scripts/.pi_creds
-.env
+# Heavy local AI weights / Vosk / ONNX models
+robot/models/*.onnx
+robot/models/*.tflite
+robot/models/*.bin
+vosk-model*/
 
-# ESP32 firmware build artifacts (host-side C++ test builds)
-robot/esp32/firmware/build/
-robot/esp32/firmware/**/*.exe
-
-# OS cruft
-Thumbs.db
+# OS & editor junk
 .DS_Store
+Thumbs.db
+.vscode/
+.idea/
+.qoder/
+.qoder-office-pptx-locks/

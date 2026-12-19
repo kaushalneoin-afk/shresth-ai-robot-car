@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# GitHub CLI (`gh`) Extension Plugin for SHRESTH AI (PieBot)
+# Install:
+#   gh extension install kaushalneoin-afk/shresth-ai-robot-car
+# Usage:
+#   gh shresth install [--with-systemd]
+#   gh shresth demo
+#   gh shresth diagnose
+#   gh shresth sim-nav
+#   gh shresth status
+set -Eeuo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LOCAL_BIN_USER="${HOME}/.local/bin/shresth"
+LOCAL_BIN_SYS="/usr/local/bin/shresth"
+
+find_shresth_bin() {
+  if command -v shresth >/dev/null 2>&1; then
+    command -v shresth
+  elif [ -x "$LOCAL_BIN_SYS" ]; then
+    echo "$LOCAL_BIN_SYS"
+  elif [ -x "$LOCAL_BIN_USER" ]; then
+    echo "$LOCAL_BIN_USER"
+  else
+    return 1
+  fi
+}
+
+cmd="${1:-help}"
+if [ $# -gt 0 ]; then shift; fi
+
+case "$cmd" in
+  install)
+    exec bash "$SCRIPT_DIR/install.sh" "$@"
+    ;;
+  uninstall)
+    exec bash "$SCRIPT_DIR/uninstall.sh" "$@"
+    ;;
+  demo|diagnose|env|sim-nav|ollama-smoke)
+    bin_path="$(find_shresth_bin)" || {
+      echo "[gh-shresth] shresth CLI not installed yet. Running installer first..."
+      bash "$SCRIPT_DIR/install.sh"
+      bin_path="$(find_shresth_bin)"
+    }
+    exec "$bin_path" --mode dev "$cmd" "$@"
+    ;;
+  status)
+    gh repo view kaushalneoin-afk/shresth-ai-robot-car --web=false 2>/dev/null || echo "Repository: https://github.com/kaushalneoin-afk/shresth-ai-robot-car"
+    if bin_path="$(find_shresth_bin 2>/dev/null)"; then
+      echo "Installed CLI: $bin_path"
+      "$bin_path" --version || true
+    else
+      echo "CLI Status: not installed (run: gh shresth install)"
+    fi
+    ;;
+  help|-h|--help|*)
+    cat <<'EOF'
+gh shresth — SHRESTH AI Autonomous Robotics GitHub CLI Plugin
+
+Commands:
+  gh shresth install [--with-systemd]  Install SHRESTH AI into isolated Linux venv
+  gh shresth demo                      Run safe simulated drive demo
+  gh shresth diagnose                  Run local hardware & safety diagnostics
+  gh shresth env                       Display resolved runtime mode & config
+  gh shresth sim-nav [--cycles N]      Run simulated autonomous waypoint navigation
+  gh shresth status                    Show repository & local CLI status
+  gh shresth uninstall                 Remove local SHRESTH AI installation
+EOF
+    ;;
+esac
