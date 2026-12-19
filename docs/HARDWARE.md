@@ -4,7 +4,7 @@
 
 <p align="center">
   <img src="images/robot_front.jpeg" alt="SHRESTH AI Front View" width="32%" />
-  <img src="images/robot_side.jpeg" alt="SHRESTH AI Side View" width="32%" />
+  <img src="images/robot_back.jpeg" alt="SHRESTH AI Back View" width="32%" />
   <img src="images/robot_top.jpeg" alt="SHRESTH AI Top Wiring View" width="32%" />
 </p>
 

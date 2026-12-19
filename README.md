@@ -20,7 +20,7 @@
 
 <p align="center">
   <img src="docs/images/robot_front.jpeg" alt="SHRESTH AI Robot Car Front" width="32%" />
-  <img src="docs/images/robot_side.jpeg" alt="SHRESTH AI Robot Car Side" width="32%" />
+  <img src="docs/images/robot_back.jpeg" alt="SHRESTH AI Robot Car Back" width="32%" />
   <img src="docs/images/robot_top.jpeg" alt="SHRESTH AI Robot Car Top" width="32%" />
 </p>
 
@@ -101,7 +101,7 @@ shresth-ai-robot-car/
 ├── .env.example                     # Sanitized configuration template
 ├── docs/
 │   ├── HARDWARE.md                  # Physical wiring diagrams, BOM & robot photos
-│   └── images/                      # Hardware build photographs (front, side, top, ESP32, sonar)
+│   └── images/                      # Hardware build photographs (front, back, top, ESP32, sonar)
 ├── esp32/ & robot/esp32/            # C++ ESP32 firmware (`BTS7960`, `HC-SR04`, watchdog, mock HAL tests)
 └── robot/
     ├── app/                         # Core Python package (ai, boot, core, safety, navigation, perception, ui, voice)
