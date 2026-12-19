@@ -1,7 +1,7 @@
 # Dependencies installed on the Pi for hardware-test mode (Linux/RPi OS only).
 # This file is NOT installed on the Windows dev host.
 picamera2>=0.3      # Raspberry Pi camera support (via apt where possible)
-opencv-python>=4.8  # image processing + MJPEG encoding
+opencv-python>=5.1.0.95  # image processing + MJPEG encoding
 libcamera-tools     # libcamera-hello diagnostics
 esptool>=4.0        # flashing the ESP32
 # Optional: platformio or arduino-cli for building the ESP32 firmware
